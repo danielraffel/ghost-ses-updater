@@ -53,4 +53,4 @@ The patch files target a specific Ghost release. Port them when Ghost changes th
 
 ## Status
 
-This project was extracted from a private, production-tested deployment so others can inspect and adapt the SES integration. The next production update will exercise this public repository before it is treated as a stable release.
+This project was extracted from a private, production-tested deployment so others can inspect and adapt the SES integration. The 6.84.0 production update was run from this public repository on Google Cloud. Treat the release-specific patch bundle as a starting point and port it when Ghost changes the affected files.
