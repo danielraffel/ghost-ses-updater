@@ -6,6 +6,15 @@ The implementation was tested against Ghost 6.84.0 on Google Cloud. The SES acco
 
 ## First-time SES setup
 
+Install the AWS CLI before running the SES setup script. Confirm it is available and authenticated for the region you plan to use.
+
+```bash
+aws --version
+aws sts get-caller-identity
+```
+
+Install it from the [AWS CLI installation guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) if either command is unavailable. Configure credentials with `aws configure` or an AWS profile. Do not put credentials in shell history or commit them to `.env`.
+
 1. Verify the sender identity in Amazon SES.
 2. Request production access if the account is still in the SES sandbox.
 3. Run `./setup-aws-infrastructure.sh` with the variables in `.env`.
