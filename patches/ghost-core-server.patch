@@ -2437,3 +2437,7 @@ diff --git a/ghost/core/core/server/services/email-analytics/index.js b/ghost/co
 +  getNewsletters,
 +  init
 +});
+
+diff --git a/ghost/core/core/server/services/email-analytics/index.js b/ghost/core/core/server/services/email-analytics/index.js
+--- a/ghost/core/core/server/services/email-analytics/index.js
++++ b/ghost/core/core/server/services/email-analytics/index.js
