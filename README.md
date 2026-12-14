@@ -30,6 +30,12 @@ Never commit `.env`, AWS keys, server addresses, or SSH keys.
 - Ghost runtime settings live on the server in `/var/www/ghost/config.production.json`.
 - The patcher creates rollback files under `/tmp` and backs up the existing admin directory before replacing it.
 
+## Local rehearsal
+
+Before touching a live server, apply the release-specific patch to a local Ghost checkout or disposable Ghost installation. Build the matching admin UI, run the focused SES tests, start Ghost locally, and run `verify-ses-installation.sh` against that installation. This lets you catch patch and layout changes before the GCP updater performs a live cutover.
+
+The local rehearsal is a validation step. It does not replace the machine-image backup and candidate-VM checks in the GCP workflow.
+
 ## Google Cloud update
 
 Install `gcloud`, `jq`, `curl`, `expect`, and `ssh`. Copy `.env.example` to `.env` and configure the project, zone, VM, SSH access, SES values, and matching Ghost source checkout.
