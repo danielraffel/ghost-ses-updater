@@ -146,3 +146,15 @@ index 54cdf5f5ba..e007c9cc34 100644
    mailgun: ['mailgun', 'emails', 'newsletters'],
 +  emailProvider: ['email provider', 'amazon ses', 'ses', 'mailgun', 'environment', 'development', 'production'],
  };
+diff --git a/clients/admin/src/editor/preview/send-test-email.tsx b/clients/admin/src/editor/preview/send-test-email.tsx
+index 02a8173cb0..6e322e6e74 100644
+--- a/clients/admin/src/editor/preview/send-test-email.tsx
++++ b/clients/admin/src/editor/preview/send-test-email.tsx
+@@ -63,6 +63,7 @@ export function SendTestEmail({
+   );
+   const mailgunIsConfigured =
+     Boolean(configData?.config.mailgunIsConfigured) ||
++    Boolean(configData?.config.emailProvider?.isConfigured) ||
+     Boolean(mailgunApiKey && mailgunDomain && mailgunBaseUrl);
+   // Until both have loaded, an unconfigured Mailgun can't be told from one not read yet.
+   const mailgunStatusKnown = configData !== undefined && settingsData !== undefined;
