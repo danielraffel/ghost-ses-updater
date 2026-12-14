@@ -23,6 +23,13 @@ Install it from the [AWS CLI installation guide](https://docs.aws.amazon.com/cli
 
 Never commit `.env`, AWS keys, server addresses, or SSH keys.
 
+## Where things live
+
+- Local private settings live in `.env`, which is ignored by Git.
+- Run updates from the root of this repository with `./update.sh`.
+- Ghost runtime settings live on the server in `/var/www/ghost/config.production.json`.
+- The patcher creates rollback files under `/tmp` and backs up the existing admin directory before replacing it.
+
 ## Google Cloud update
 
 Install `gcloud`, `jq`, `curl`, `expect`, and `ssh`. Copy `.env.example` to `.env` and configure the project, zone, VM, SSH access, SES values, and matching Ghost source checkout.
