@@ -1,6 +1,6 @@
 # Ghost SES Updater
 
-This repository adds Amazon SES email delivery and email analytics to a self-hosted Ghost installation. It includes a guarded Google Cloud workflow that creates a replacement VM, updates Ghost, applies the SES overlay, verifies the result, and transfers the existing static IP only after the candidate is healthy.
+This repository adds Amazon SES email delivery and email analytics to a self-hosted Ghost installation. Once configured, it supports both transactional messages such as invitations and password resets and newsletter emails. It includes a guarded Google Cloud workflow that creates a replacement VM, updates Ghost, applies the SES overlay, verifies the result, and transfers the existing static IP only after the candidate is healthy.
 
 The implementation was tested against Ghost 6.84.0 on Google Cloud. The SES account and event configuration were established some time ago and have not been freshly re-created for this release. Treat the setup steps as a tested configuration path and verify your own AWS account, region, sending limits, and DNS before relying on it.
 
