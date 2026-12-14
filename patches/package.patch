@@ -1,8 +1,8 @@
 diff --git a/ghost/package.json b/ghost/package.json
-index b5c31598ba..1ad2333b7e 100644
+index 6ca0c22fa0..9d47366a80 100644
 --- a/ghost/package.json
 +++ b/ghost/package.json
-@@ -242,7 +242,9 @@
+@@ -241,7 +241,9 @@
      "ua-parser-js": "1.0.42",
      "undici": "catalog:",
      "unidecode": "catalog:",
