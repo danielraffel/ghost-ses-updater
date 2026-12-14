@@ -1,9 +1,11 @@
-# Ghost SES updater is now public
+# I made the Ghost SES updater public
 
-Mailgun’s changes forced me to build an Amazon SES email path for Ghost. I kept the updater private while I worked through Ghost release changes, SES analytics, backups, candidate Google Cloud VMs, and safe cutovers.
+**TL;DR:** Ghost didn’t accept my SES PR, so I ended up writing a patch that I apply with each Ghost update. I wrote up the background here and published the updater on GitHub.
 
-That work is now available in [ghost-ses-updater](https://github.com/danielraffel/ghost-ses-updater). It includes first-time SES setup guidance, the Google Cloud replacement-VM workflow, manual patching instructions for traditional hosting, configuration templates, and post-update verification.
+I built this after Mailgun stopped being a workable option for my Ghost site. The public repository now contains the SES setup instructions, the Ghost patch, verification checks, and the Google Cloud updater I use to create a replacement VM, update Ghost, apply the patch, and cut over safely.
 
-The SES account and event setup were created some time ago, so I have not freshly recreated every AWS resource for this release. The repository preserves the configuration path that is running successfully on my Ghost site, while leaving provider-specific choices visible for adaptation.
+I used the public repository for the Ghost 6.84.0 production update. It is designed to be adapted for other hosting providers, although the traditional-hosting path has not been tested on every provider.
 
-I used the public repository for the next Ghost update and verified the 6.84.0 production run from it. I will continue improving it from future release ports. If you host Ghost on Google Cloud and want SES email delivery, this should give you a practical starting point.
+Background: [my original Ghost/SES post](https://danielraffel.me/2025/11/06/i-got-ghosted-by-mailgun-so-i-built-a-fix/)
+
+Updater: [github.com/danielraffel/ghost-ses-updater](https://github.com/danielraffel/ghost-ses-updater)

@@ -45,7 +45,7 @@ For a host that cannot create replacement VMs, take a provider snapshot or backu
 
 Restart Ghost only after verification passes. Keep a provider snapshot and a copy of the previous Ghost version so rollback does not depend on this script. Set `GHOST_DIR` when using `patch-ses-only.sh` with a nonstandard installation path.
 
-The repository cannot test every provider, init system, filesystem layout, or Ghost installation method. Adapt the path and service commands for your host.
+This path has not been tested on a traditional hosting provider. It should work when the host has a normal Ghost installation, SSH access, and a provider snapshot or backup. Adapt the installation path and service commands for your host. The patcher may leave a backup directory under `/tmp` and a previous admin backup beside the active admin files. Remove those only after you have verified the update and no rollback is needed.
 
 ## Customization
 
