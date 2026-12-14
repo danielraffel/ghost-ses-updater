@@ -1,0 +1,2439 @@
+diff --git a/ghost/core/core/server/adapters/email/email-provider-base.js b/ghost/core/core/server/adapters/email/email-provider-base.js
+new file mode 100644
+index 0000000000..36c941413e
+--- /dev/null
++++ b/ghost/core/core/server/adapters/email/email-provider-base.js
+@@ -0,0 +1,52 @@
++const errors = require('@tryghost/errors');
++
++/**
++ * Base class for email provider adapters
++ *
++ * Email provider adapters handle sending bulk emails through various email service providers.
++ * All email provider adapters must extend this base class and implement the required methods.
++ *
++ * @abstract
++ */
++class EmailProviderBase {
++    /**
++     * @param {Object} config - Provider-specific configuration
++     */
++    constructor(config) {
++        Object.defineProperty(this, 'requiredFns', {
++            value: ['send'],
++            writable: false
++        });
++
++        /**
++         * Provider configuration
++         * @type {Object}
++         */
++        this.config = config || {};
++    }
++
++    /**
++     * Send an email
++     *
++     * @abstract
++     * @param {Object} data - Email data
++     * @param {string} data.subject - Email subject
++     * @param {string} data.html - Email HTML content
++     * @param {string} data.plaintext - Email plain text content
++     * @param {Object[]} data.recipients - Array of recipient objects
++     * @param {string} data.recipients[].email - Recipient email address
++     * @param {Object} [options] - Send options
++     * @param {boolean} [options.clickTrackingEnabled] - Enable click tracking
++     * @param {boolean} [options.openTrackingEnabled] - Enable open tracking
++     * @returns {Promise<{id: string}>} Object containing the provider's message ID
++     */
++    async send(data, options) {
++        void data;
++        void options;
++        throw new errors.IncorrectUsageError({
++            message: 'send() must be implemented by email provider adapter'
++        });
++    }
++}
++
++module.exports = EmailProviderBase;
+diff --git a/ghost/core/core/server/adapters/email/ses/index.js b/ghost/core/core/server/adapters/email/ses/index.js
+new file mode 100644
+index 0000000000..07dfca4c68
+--- /dev/null
++++ b/ghost/core/core/server/adapters/email/ses/index.js
+@@ -0,0 +1,618 @@
++const EmailProviderBase = require('../email-provider-base');
++const errors = require('@tryghost/errors');
++const debug = require('@tryghost/debug')('email-service:ses-adapter');
++
++/**
++ * Amazon SES Email Provider Adapter
++ *
++ * Sends emails through Amazon SES bulk email API.
++ * Extends EmailProviderBase to work with Ghost's AdapterManager.
++ */
++class SESEmailProvider extends EmailProviderBase {
++    #sesClient;
++    #config;
++    #sesConfig;
++    #errorHandler;
++
++    /**
++     * @param {Object} config - Adapter configuration
++     * @param {Object} config.ses - SES client configuration
++     * @param {string} config.ses.region - AWS region (e.g., 'us-west-1')
++     * @param {string} [config.ses.accessKeyId] - AWS access key ID (optional if using IAM role)
++     * @param {string} [config.ses.secretAccessKey] - AWS secret access key
++     * @param {string} config.ses.fromEmail - Verified sender email address
++     * @param {string} [config.ses.configurationSet] - SES configuration set name
++     * @param {Function} [config.errorHandler] - Error handler for logging exceptions
++     */
++    constructor(config) {
++        super(config);
++
++        // Config can be passed in two ways:
++        // 1. Direct config from adapter manager: { region, accessKeyId, ... }
++        // 2. Wrapped config: { ses: { region, accessKeyId, ... } }
++        const sesConfig = config.ses || config;
++
++        // Validate required configuration
++        if (!sesConfig.region) {
++            throw new errors.IncorrectUsageError({
++                message: 'SES adapter requires region in configuration'
++            });
++        }
++
++        if (!sesConfig.fromEmail) {
++            throw new errors.IncorrectUsageError({
++                message: 'SES adapter requires fromEmail in configuration'
++            });
++        }
++
++        // Dynamically load AWS SDK (optional dependency)
++        try {
++            const {SESClient} = require('@aws-sdk/client-ses');
++
++            // Store full config to preserve root-level fields
++            this.#config = config;
++            this.#sesConfig = sesConfig;
++            this.#errorHandler = config.errorHandler;
++
++            // Create SES client
++            const clientConfig = {
++                region: sesConfig.region
++            };
++
++            // Add credentials if provided (otherwise uses IAM role)
++            if (sesConfig.accessKeyId && sesConfig.secretAccessKey) {
++                clientConfig.credentials = {
++                    accessKeyId: sesConfig.accessKeyId,
++                    secretAccessKey: sesConfig.secretAccessKey
++                };
++            }
++
++            this.#sesClient = new SESClient(clientConfig);
++        } catch (err) {
++            if (err.code === 'MODULE_NOT_FOUND') {
++                throw new errors.IncorrectUsageError({
++                    message: 'AWS SDK not installed. Install with: yarn add @aws-sdk/client-ses',
++                    help: 'SES email provider requires @aws-sdk/client-ses as an optional dependency'
++                });
++            }
++            throw err;
++        }
++    }
++
++    /**
++     * Sanitize email header value to prevent header injection attacks
++     * @private
++     * @param {string} value - Header value to sanitize
++     * @returns {string} Sanitized header value
++     */
++    #sanitizeHeader(value) {
++        if (!value) {
++            return '';
++        }
++        // Remove all CR and LF characters to prevent header injection
++        return String(value).replace(/[\r\n]/g, '');
++    }
++
++    /**
++     * Chunk array into smaller arrays
++     * @private
++     * @param {Array} array - Array to chunk
++     * @param {number} size - Chunk size
++     * @returns {Array} Array of chunks
++     */
++    #chunkArray(array, size) {
++        const chunks = [];
++        for (let i = 0; i < array.length; i += size) {
++            chunks.push(array.slice(i, i + size));
++        }
++        return chunks;
++    }
++
++    /**
++     * Build MIME email content for a single recipient
++     * @private
++     * @param {Object} params - Email parameters
++     * @param {string} params.from - From address
++     * @param {string} params.to - To address (recipient email)
++     * @param {string} params.subject - Email subject
++     * @param {string} params.html - HTML content
++     * @param {string} params.plaintext - Plain text content
++     * @param {string} [params.replyTo] - Reply-to address
++     * @returns {string} MIME formatted email
++     */
++    #buildMIMEEmail({from, to, subject, html, plaintext, replyTo}) {
++        const boundary = `----=_Part_${Date.now()}_${Math.random().toString(36).substring(7)}`;
++
++        // Sanitize all header values to prevent header injection attacks
++        const sanitizedFrom = this.#sanitizeHeader(from);
++        const sanitizedTo = this.#sanitizeHeader(to);
++        const sanitizedSubject = this.#sanitizeHeader(subject);
++        const sanitizedReplyTo = this.#sanitizeHeader(replyTo);
++
++        // Extract domain from 'from' address for Message-ID
++        const domain = sanitizedFrom.match(/@([^>]+)/)?.[1] || 'localhost';
++        const messageId = `<${Date.now()}.${Math.random().toString(36).substring(2)}@${domain}>`;
++
++        let mime = [
++            `From: ${sanitizedFrom}`,
++            `To: ${sanitizedTo}`,
++            `Subject: ${sanitizedSubject}`,
++            `Date: ${new Date().toUTCString()}`,
++            `Message-ID: ${messageId}`
++        ];
++
++        if (sanitizedReplyTo) {
++            mime.push(`Reply-To: ${sanitizedReplyTo}`);
++        }
++
++        // Encode content as quoted-printable
++        const encodedPlaintext = this.#encodeQuotedPrintable(plaintext || '');
++        const encodedHtml = this.#encodeQuotedPrintable(html || '');
++
++        mime = mime.concat([
++            'MIME-Version: 1.0',
++            `Content-Type: multipart/alternative; boundary="${boundary}"`,
++            '',
++            `--${boundary}`,
++            'Content-Type: text/plain; charset=UTF-8',
++            'Content-Transfer-Encoding: quoted-printable',
++            '',
++            encodedPlaintext,
++            '',
++            `--${boundary}`,
++            'Content-Type: text/html; charset=UTF-8',
++            'Content-Transfer-Encoding: quoted-printable',
++            '',
++            encodedHtml,
++            '',
++            `--${boundary}--`
++        ]);
++
++        return mime.join('\r\n');
++    }
++
++    /**
++     * Escape HTML special characters to prevent XSS
++     * @private
++     * @param {string} str - String to escape
++     * @returns {string} HTML-escaped string
++     */
++    #escapeHtml(str) {
++        const htmlEscapes = {
++            '&': '&amp;',
++            '<': '&lt;',
++            '>': '&gt;',
++            '"': '&quot;',
++            '\'': '&#x27;',
++            '/': '&#x2F;'
++        };
++        return String(str).replace(/[&<>"'/]/g, char => htmlEscapes[char]);
++    }
++
++    /**
++     * Encode string as quoted-printable (RFC 2045)
++     * Works on UTF-8 bytes, not UTF-16 code units
++     * @private
++     * @param {string} str - String to encode
++     * @returns {string} Quoted-printable encoded string
++     */
++    #encodeQuotedPrintable(str) {
++        if (!str) {
++            return '';
++        }
++
++        // Convert string to UTF-8 bytes
++        const utf8Bytes = Buffer.from(str, 'utf8');
++
++        let encoded = '';
++        let lineLength = 0;
++
++        for (let i = 0; i < utf8Bytes.length; i++) {
++            const byte = utf8Bytes[i];
++            const nextByte = i + 1 < utf8Bytes.length ? utf8Bytes[i + 1] : null;
++
++            // RFC 2045: Preserve CRLF sequences as literal \r\n (not encoded)
++            if (byte === 0x0D && nextByte === 0x0A) {
++                // Hard line break - preserve as-is
++                encoded += '\r\n';
++                lineLength = 0;
++                i += 1; // Skip the LF byte (already processed)
++                continue;
++            }
++
++            // Check if trailing space/tab before line break
++            const isTrailingSpace = (byte === 0x20 || byte === 0x09) &&
++                                   (nextByte === 0x0D || nextByte === 0x0A || nextByte === null);
++
++            // RFC 2045: Must encode if:
++            // - Outside printable ASCII range (33-126, excluding 61)
++            // - Equals sign (61 = '=')
++            // - Trailing space or tab before line break
++            // - Standalone CR or LF (not part of CRLF)
++            if (byte < 33 || byte > 126 || byte === 61 || isTrailingSpace) {
++                // Encode as =XX
++                const hex = byte.toString(16).toUpperCase().padStart(2, '0');
++                encoded += '=' + hex;
++                lineLength += 3;
++            } else {
++                // Safe printable character
++                encoded += String.fromCharCode(byte);
++                lineLength += 1;
++            }
++
++            // Soft line break at 75 chars (leave room for =\r\n)
++            // Don't break if we're about to hit a hard line break
++            if (lineLength >= 75 && i + 1 < utf8Bytes.length) {
++                const next = utf8Bytes[i + 1];
++                // Check if next is start of CRLF sequence
++                const isNextCRLF = next === 0x0D && i + 2 < utf8Bytes.length && utf8Bytes[i + 2] === 0x0A;
++                if (!isNextCRLF) {
++                    encoded += '=\r\n';
++                    lineLength = 0;
++                }
++            }
++        }
++
++        return encoded;
++    }
++
++    /**
++     * Process replacement tokens in content
++     * @private
++     * @param {string} content - Content with %%{...}%% tokens
++     * @param {Array} replacements - Array of {id, value} objects
++     * @param {Array} replacementDefinitions - Array of {id, token} objects defining the tokens
++     * @param {boolean} isHtml - Whether content is HTML (requires escaping)
++     * @returns {string} Content with tokens replaced
++     */
++    #processReplacements(content, replacements, replacementDefinitions = [], isHtml = false) {
++        if (!content || !replacements || replacements.length === 0) {
++            return content;
++        }
++
++        let processedContent = content;
++
++        for (const replacement of replacements) {
++            // Find the token string from replacementDefinitions using the replacement id
++            const token = replacement.token || replacementDefinitions.find(def => def.id === replacement.id)?.token;
++            if (!token) {
++                continue;
++            }
++
++            // Get value, defaulting to empty string if null/undefined
++            let value = replacement.value !== null && replacement.value !== undefined
++                ? String(replacement.value)
++                : '';
++
++            // Escape HTML entities in values when processing HTML content (XSS prevention)
++            if (isHtml) {
++                value = this.#escapeHtml(value);
++            }
++
++            // Replace all occurrences of this token (global replace)
++            // Handle both string tokens and RegExp tokens
++            let tokenRegex;
++            if (token instanceof RegExp) {
++                // If already a RegExp, ensure it has global flag
++                const flags = token.flags.includes('g') ? token.flags : `${token.flags}g`;
++                tokenRegex = new RegExp(token.source, flags);
++            } else {
++                // If string, escape special chars and create RegExp
++                const escapedToken = String(token).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++                tokenRegex = new RegExp(escapedToken, 'g');
++            }
++            processedContent = processedContent.replace(tokenRegex, value);
++        }
++
++        return processedContent;
++    }
++
++    /**
++     * Create AWS SES error message for storing in the database
++     * @private
++     * @param {Object} error - AWS error object
++     * @returns {string} Error message (max 2000 chars)
++     */
++    #createSESErrorMessage(error) {
++        const message = (error?.message || 'SES Error') + (error?.$metadata?.httpStatusCode ? ` (${error.$metadata.httpStatusCode})` : '');
++        return message.slice(0, 2000);
++    }
++
++    /**
++     * Send bulk email without personalization (efficient for large newsletters)
++     * Sends ONE email with up to 50 recipients in BCC per batch
++     * @private
++     */
++    async #sendBulk({subject, html, plaintext, from, replyTo, emailId, recipients, startTime}) {
++        const {SendRawEmailCommand} = require('@aws-sdk/client-ses');
++
++        // SES allows up to 50 destinations per SendRawEmail call
++        const BATCH_SIZE = 50;
++        const batches = this.#chunkArray(recipients, BATCH_SIZE);
++        const results = [];
++
++        debug(`sending bulk email to ${recipients.length} recipients in ${batches.length} batches`);
++
++        for (const batch of batches) {
++            // Build MIME email with BCC recipients
++            // Fold Bcc header to stay within RFC 5322's 998-character line limit
++            const bccAddresses = batch.map(r => r.email);
++            const bccHeaderLines = [];
++            let currentLine = 'Bcc: ';
++            for (const address of bccAddresses) {
++                const separator = currentLine === 'Bcc: ' ? '' : ', ';
++                if ((currentLine + separator + address).length > 998) {
++                    bccHeaderLines.push(`${currentLine},`);
++                    currentLine = ` ${address}`;
++                } else {
++                    currentLine += `${separator}${address}`;
++                }
++            }
++            bccHeaderLines.push(currentLine);
++
++            // Sanitize all header values to prevent header injection attacks
++            const sanitizedFrom = this.#sanitizeHeader(from || this.#sesConfig.fromEmail);
++            const sanitizedSubject = this.#sanitizeHeader(subject);
++            const sanitizedReplyTo = this.#sanitizeHeader(replyTo);
++
++            // Encode content as quoted-printable
++            const encodedPlaintext = this.#encodeQuotedPrintable(plaintext || '');
++            const encodedHtml = this.#encodeQuotedPrintable(html || '');
++
++            const boundary = `----=_Part_${Date.now()}_${Math.random().toString(36).substring(7)}`;
++            const domain = sanitizedFrom.match(/@([^>]+)/)?.[1] || 'localhost';
++            const messageId = `<${Date.now()}.${Math.random().toString(36).substring(2)}@${domain}>`;
++
++            let mime = [
++                `From: ${sanitizedFrom}`,
++                `To: undisclosed-recipients:;`,
++                ...bccHeaderLines,
++                `Subject: ${sanitizedSubject}`,
++                `Date: ${new Date().toUTCString()}`,
++                `Message-ID: ${messageId}`
++            ];
++
++            if (sanitizedReplyTo) {
++                mime.push(`Reply-To: ${sanitizedReplyTo}`);
++            }
++
++            mime = mime.concat([
++                'MIME-Version: 1.0',
++                `Content-Type: multipart/alternative; boundary="${boundary}"`,
++                '',
++                `--${boundary}`,
++                'Content-Type: text/plain; charset=UTF-8',
++                'Content-Transfer-Encoding: quoted-printable',
++                '',
++                encodedPlaintext,
++                '',
++                `--${boundary}`,
++                'Content-Type: text/html; charset=UTF-8',
++                'Content-Transfer-Encoding: quoted-printable',
++                '',
++                encodedHtml,
++                '',
++                `--${boundary}--`
++            ]);
++
++            const rawMessage = mime.join('\r\n');
++
++            // Build SendRawEmail command with all batch recipients as Destinations
++            const command = new SendRawEmailCommand({
++                Source: from || this.#sesConfig.fromEmail,
++                Destinations: batch.map(r => r.email),
++                RawMessage: {
++                    Data: Buffer.from(rawMessage)
++                },
++                ConfigurationSetName: this.#sesConfig.configurationSet,
++                Tags: [
++                    {
++                        Name: 'email-id',
++                        Value: emailId || 'unknown'
++                    }
++                ]
++            });
++
++            // Send via SES
++            const response = await this.#sesClient.send(command);
++            results.push(response.MessageId);
++        }
++
++        const duration = Date.now() - startTime;
++        const throughput = recipients.length / (Math.max(duration, 1) / 1000);
++        debug(`sent bulk email to ${recipients.length} recipients in ${duration}ms (${throughput.toFixed(2)} emails/sec)`);
++        debug(`SES returned ${results.length} batch MessageId(s)`);
++
++        // Return first MessageId (represents the bulk send)
++        return {
++            id: results[0] || 'unknown'
++        };
++    }
++
++    /**
++     * Send an email using the Amazon SES API
++     * @param {Object} data - Email data
++     * @param {string} data.subject - Email subject
++     * @param {string} data.html - Email HTML content
++     * @param {string} data.plaintext - Email plain text content
++     * @param {string} data.from - From address
++     * @param {string} data.replyTo - Reply-to address
++     * @param {string} data.emailId - Email ID
++     * @param {Array} data.recipients - Array of recipients with {email, replacements}
++     * @param {Array} data.replacementDefinitions - Replacement definitions
++     * @param {Object} options - Send options
++     * @param {boolean} options.openTrackingEnabled - Enable open tracking
++     * @param {boolean} options.clickTrackingEnabled - Enable click tracking
++     * @returns {Promise<{id: string}>} Provider message ID
++     */
++    async send(data) {
++        const {
++            subject,
++            html,
++            plaintext,
++            from,
++            replyTo,
++            emailId,
++            recipients = [],
++            replacementDefinitions = []
++        } = data;
++
++        const startTime = Date.now();
++        debug(`sending message to ${recipients.length} recipients with ${replacementDefinitions.length} replacements`);
++
++        try {
++            // Check if personalization is actually being used
++            // Note: Ghost always adds required system tokens (list_unsubscribe, etc) to every recipient
++            // We need to check if there are ANY tokens beyond the required ones
++            // Required tokens that are always present: list_unsubscribe
++            const REQUIRED_TOKEN_IDS = ['list_unsubscribe'];
++
++            const hasPersonalization = recipients.some((r) => {
++                if (!r.replacements || r.replacements.length === 0) {
++                    return false;
++                }
++                // Check if there are any replacements beyond required system tokens
++                return r.replacements.some(replacement => !REQUIRED_TOKEN_IDS.includes(replacement.id));
++            });
++
++            if (!hasPersonalization) {
++                // No personalization: send ONE email with all recipients in BCC (efficient for large newsletters)
++                return await this.#sendBulk({subject, html, plaintext, from, replyTo, emailId, recipients, startTime});
++            }
++
++            // With personalization: send individual emails per recipient
++            const {SendRawEmailCommand} = require('@aws-sdk/client-ses');
++
++            // Process recipients with personalization
++            // Each recipient gets a personalized email with their specific replacement values
++            const batchSize = 10; // Process 10 recipients in parallel
++            const chunks = this.#chunkArray(recipients, batchSize);
++            const results = [];
++
++            for (const chunk of chunks) {
++                // Send emails in parallel for this batch
++                const batchPromises = chunk.map(async (recipient) => {
++                    // Process replacements for this recipient (escape HTML in values)
++                    const personalizedHtml = this.#processReplacements(html, recipient.replacements, replacementDefinitions, true);
++                    const personalizedPlaintext = this.#processReplacements(plaintext, recipient.replacements, replacementDefinitions, false);
++
++                    // Build personalized MIME email
++                    const rawMessage = this.#buildMIMEEmail({
++                        from: from || this.#sesConfig.fromEmail,
++                        to: recipient.email,
++                        subject,
++                        html: personalizedHtml,
++                        plaintext: personalizedPlaintext,
++                        replyTo
++                    });
++
++                    // Build SendRawEmail command
++                    const command = new SendRawEmailCommand({
++                        Source: from || this.#sesConfig.fromEmail,
++                        Destinations: [recipient.email],
++                        RawMessage: {
++                            Data: Buffer.from(rawMessage)
++                        },
++                        ConfigurationSetName: this.#sesConfig.configurationSet,
++                        Tags: [
++                            {
++                                Name: 'email-id',
++                                Value: emailId || 'unknown'
++                            },
++                            {
++                                Name: 'recipient-email',
++                                // SES tags only allow: alphanumeric, '_', '-', '.', '@'
++                                // Replace '+' and other invalid characters with '_'
++                                Value: recipient.email.replace(/[^a-zA-Z0-9_.\-@]/g, '_')
++                            }
++                        ]
++                    });
++
++                    // Send via SES
++                    const response = await this.#sesClient.send(command);
++                    return {
++                        messageId: response.MessageId,
++                        recipient: recipient.email
++                    };
++                });
++
++                // Wait for all emails in this batch to be sent
++                const batchResults = await Promise.all(batchPromises);
++                results.push(...batchResults.filter(Boolean));
++            }
++
++            const duration = Date.now() - startTime;
++            const throughput = recipients.length / (Math.max(duration, 1) / 1000);
++            debug(`sent ${recipients.length} personalized messages in ${duration}ms (${throughput.toFixed(2)} emails/sec)`);
++            debug(`SES returned ${results.length} individual MessageIds`);
++
++            // Return first MessageId as provider_id (fits in 255 char column)
++            // Analytics reconciliation works via:
++            // 1. Each SES event has its own real MessageId (in providerId field)
++            // 2. All events grouped by email-id tag (set in SES Tags)
++            // 3. Database provider_id is just a reference, not used for matching
++            return {
++                id: results[0]?.messageId || 'unknown'
++            };
++        } catch (e) {
++            let ghostError;
++
++            // Redact PII from error details
++            const redactedError = {
++                name: e.name,
++                message: e.message,
++                code: e.code,
++                statusCode: e.$metadata?.httpStatusCode
++            };
++
++            const errorDetails = JSON.stringify({
++                error: redactedError,
++                recipientCount: recipients.length
++            }).slice(0, 2000);
++
++            ghostError = new errors.EmailError({
++                statusCode: e.$metadata?.httpStatusCode || 500,
++                message: this.#createSESErrorMessage(e),
++                errorDetails,
++                context: `Amazon SES Error: ${e.message}`,
++                help: 'https://ghost.org/docs/newsletters/#bulk-email-configuration',
++                code: 'BULK_EMAIL_SEND_FAILED',
++                err: e
++            });
++
++            // Log to Sentry if error handler provided
++            if (this.#errorHandler) {
++                try {
++                    // Promise resolution is fire-and-forget, catch to prevent unhandled rejection
++                    Promise.resolve(this.#errorHandler(ghostError)).catch(() => {});
++                } catch (handlerError) {
++                    // Ignore handler errors - we still want to throw the original error
++                }
++            }
++
++            throw ghostError;
++        }
++    }
++
++    /**
++     * Get maximum recipients per batch
++     * @returns {number} Maximum number of recipients
++     */
++    getMaximumRecipients() {
++        // SES bulk send limit is 50 recipients per call
++        // This matches AWS SES API limits for batch sending
++        return 50;
++    }
++
++    /**
++     * Get target delivery window in seconds
++     * @returns {number} Delivery window in seconds
++     */
++    getTargetDeliveryWindow() {
++        // SES doesn't have specific delivery windows like Mailgun
++        // Return a reasonable value for batch processing
++        return 3600; // 1 hour
++    }
++}
++
++module.exports = SESEmailProvider;
+diff --git a/ghost/core/core/server/api/endpoints/utils/public-config/config.js b/ghost/core/core/server/api/endpoints/utils/public-config/config.js
+index 5d9e43ee6f..af6dc5463e 100644
+--- a/ghost/core/core/server/api/endpoints/utils/public-config/config.js
++++ b/ghost/core/core/server/api/endpoints/utils/public-config/config.js
+@@ -6,6 +6,13 @@ const databaseInfo = require('../../../../data/db/info');
+ const ghostVersion = require('@tryghost/version');
+ const lexicalLib = require('../../../../lib/lexical');
+ 
++const getEmailConfigurationSource = () => {
++  const usesEnvironmentVariables = Object.keys(process.env).some((key) =>
++    key.toLowerCase().startsWith('adapters__email__'),
++  );
++  return usesEnvironmentVariables ? 'environment' : `config.${config.get('env')}.json`;
++};
++
+ const tinybirdStatsPayloadProperties = ['endpoint', 'endpointBrowser', 'version', 'datasource'];
+ 
+ const tinybirdLocalStatsPayloadProperties = ['enabled', 'endpoint', 'datasource'];
+@@ -62,6 +69,15 @@ module.exports = function getConfigProperties() {
+     stripeDirect: config.get('stripeDirect'),
+     mailgunIsConfigured: !!(config.get('bulkEmail') && config.get('bulkEmail').mailgun),
+     emailAnalytics: config.get('emailAnalytics:enabled'),
++    emailProvider: {
++      active: config.get('adapters:email:active') || 'mailgun',
++      configurationSource: getEmailConfigurationSource(),
++      isConfigured: Boolean(
++        config.get('adapters:email:active') === 'ses'
++          ? config.get('adapters:email:ses:region')
++          : config.get('bulkEmail:mailgun'),
++      ),
++    },
+     hostSettings: sanitizeHostSettings(config.get('hostSettings')),
+     klipy: config.get('klipy'),
+     pintura: config.get('pintura'),
+diff --git a/ghost/core/core/server/api/endpoints/utils/serializers/output/config.js b/ghost/core/core/server/api/endpoints/utils/serializers/output/config.js
+index 9aea97b52a..d77299d954 100644
+--- a/ghost/core/core/server/api/endpoints/utils/serializers/output/config.js
++++ b/ghost/core/core/server/api/endpoints/utils/serializers/output/config.js
+@@ -17,6 +17,7 @@ module.exports = {
+       'stripeDirect',
+       'mailgunIsConfigured',
+       'emailAnalytics',
++      'emailProvider',
+       'hostSettings',
+       'klipy',
+       'pintura',
+diff --git a/ghost/core/core/server/services/email-analytics/email-analytics-provider-ses.js b/ghost/core/core/server/services/email-analytics/email-analytics-provider-ses.js
+new file mode 100644
+index 0000000000..3dab281c45
+--- /dev/null
++++ b/ghost/core/core/server/services/email-analytics/email-analytics-provider-ses.js
+@@ -0,0 +1,460 @@
++const debug = require('@tryghost/debug')('email-analytics:ses');
++const logging = require('@tryghost/logging');
++
++/**
++ * Email Analytics Provider for Amazon SES
++ *
++ * Fetches email events from SES via SQS queue and normalizes them to Ghost's format.
++ *
++ * Event Flow: SES → SNS → SQS → Ghost
++ */
++class EmailAnalyticsProviderSES {
++    #config;
++    #sqsClient;
++    #lastFetchedEventId;
++    #processedMessageIds;
++    #maxProcessedMessageIds;
++
++    constructor({config}) {
++        this.#config = config;
++        this.#lastFetchedEventId = null;
++        this.#processedMessageIds = new Set(); // Track processed messages to avoid duplicates
++        this.#maxProcessedMessageIds = 10000; // Limit Set size to prevent memory leak
++
++        // Initialize SQS client if configuration is provided
++        if (config?.queueUrl) {
++            try {
++                const {SQSClient} = require('@aws-sdk/client-sqs');
++
++                const clientConfig = {
++                    region: config.region || 'us-west-1'
++                };
++
++                // Add credentials if provided (otherwise uses IAM role)
++                if (config.accessKeyId && config.secretAccessKey) {
++                    clientConfig.credentials = {
++                        accessKeyId: config.accessKeyId,
++                        secretAccessKey: config.secretAccessKey
++                    };
++                }
++
++                this.#sqsClient = new SQSClient(clientConfig);
++                debug('Initialized SES analytics provider with SQS client');
++                debug(`Queue URL: ${config.queueUrl}`);
++            } catch (err) {
++                if (err.code === 'MODULE_NOT_FOUND') {
++                    logging.error('[SES Analytics] AWS SQS SDK not installed. Install with: yarn add @aws-sdk/client-sqs');
++                }
++                throw err;
++            }
++        } else {
++            logging.warn('[SES Analytics] No SQS configuration provided. Analytics will not be available.');
++        }
++    }
++
++    /**
++     * Fetches the latest events from SES via SQS
++     *
++     * @param {Function} batchHandler - Function to call with batches of events
++     * @param {Object} [options] - Fetch options
++     * @param {Number} [options.maxEvents] - Maximum number of events to fetch
++     * @param {Date} [options.begin] - Start timestamp
++     * @param {Date} [options.end] - End timestamp
++     * @param {String[]} [options.events] - Event types to fetch
++     */
++    async fetchLatest(batchHandler, options = {}) {
++        debug('fetchLatest called with options:', options);
++
++        if (!this.#sqsClient) {
++            debug('SQS client not initialized, skipping fetch');
++            return;
++        }
++
++        try {
++            // Poll SQS queue continuously until empty or maxEvents reached
++            // SQS returns max 10 per call, so we loop
++            const allMessages = [];
++            let hasMore = true;
++            const maxIterations = 1000; // Safety limit: 10,000 messages max (1000 * 10)
++            let iterations = 0;
++            const maxEvents = options.maxEvents || Infinity;
++
++            while (hasMore && iterations < maxIterations && allMessages.length < maxEvents) {
++                // Calculate how many more messages we can fetch
++                const remaining = maxEvents - allMessages.length;
++                const fetchSize = Math.min(10, remaining);
++
++                const messages = await this.#pollSQSQueue(fetchSize);
++
++                if (!messages || messages.length === 0) {
++                    hasMore = false;
++                } else {
++                    allMessages.push(...messages);
++                    debug(`Batch ${iterations + 1}: Received ${messages.length} messages (total: ${allMessages.length})`);
++
++                    // If we got fewer than requested, the queue is likely empty
++                    if (messages.length < fetchSize) {
++                        hasMore = false;
++                    }
++
++                    // Stop if we've reached maxEvents
++                    if (allMessages.length >= maxEvents) {
++                        debug(`Reached maxEvents limit of ${maxEvents}`);
++                        hasMore = false;
++                    }
++                }
++
++                iterations += 1;
++            }
++
++            if (allMessages.length === 0) {
++                debug('No messages in queue');
++                return;
++            }
++
++            debug(`Received ${allMessages.length} messages from SQS`);
++
++            // Extract and normalize events from SQS messages
++            const events = [];
++            const messagesToDelete = [];
++
++            for (const message of allMessages) {
++                try {
++                    // Skip if already processed (deduplication)
++                    if (this.#processedMessageIds.has(message.MessageId)) {
++                        debug(`Skipping duplicate message: ${message.MessageId}`);
++                        messagesToDelete.push(message);
++                        continue;
++                    }
++
++                    // Parse SNS message wrapper
++                    const snsMessage = JSON.parse(message.Body);
++
++                    // Parse SES event from SNS message
++                    const sesEvent = JSON.parse(snsMessage.Message);
++
++                    // Normalize to Ghost format - may return array for bulk emails
++                    const normalizedEvents = this.#normalizeEvent(sesEvent);
++
++                    if (normalizedEvents) {
++                        // Handle both single event and array of events (bulk sends)
++                        const eventsArray = Array.isArray(normalizedEvents) ? normalizedEvents : [normalizedEvents];
++
++                        // Track if we processed all events from this message
++                        let fullyProcessed = true;
++
++                        for (const normalizedEvent of eventsArray) {
++                            // Stop if we've reached maxEvents limit
++                            if (events.length >= maxEvents) {
++                                debug(`Reached maxEvents limit of ${maxEvents}, stopping event processing`);
++                                fullyProcessed = false; // We broke early, don't delete message
++                                break;
++                            }
++
++                            // Apply filters
++                            if (this.#shouldIncludeEvent(normalizedEvent, options)) {
++                                events.push(normalizedEvent);
++                            }
++                        }
++
++                        // Only mark for deletion if we fully processed all events from this message
++                        // If we broke early due to maxEvents, leave message in queue for next run
++                        if (fullyProcessed) {
++                            messagesToDelete.push(message);
++                            this.#processedMessageIds.add(message.MessageId);
++                        } else {
++                            debug(`Partially processed message ${message.MessageId} - leaving in queue for next run`);
++                        }
++                    }
++
++                    // Stop processing messages if we've hit maxEvents
++                    if (events.length >= maxEvents) {
++                        break;
++                    }
++                } catch (error) {
++                    logging.error('[SES Analytics] Error processing SQS message:', error);
++                    // Don't delete messages that failed to process
++                }
++            }
++
++            debug(`Normalized ${events.length} events (limit: ${maxEvents})`);
++
++            // Trim events to maxEvents limit (in case we slightly exceeded)
++            const eventsToProcess = events.length > maxEvents ? events.slice(0, maxEvents) : events;
++
++            // Process events in batches
++            if (eventsToProcess.length > 0) {
++                await batchHandler(eventsToProcess);
++
++                // Remember the last event ID we processed
++                this.#lastFetchedEventId = eventsToProcess[eventsToProcess.length - 1].id;
++            }
++
++            // Delete successfully processed messages from queue
++            if (messagesToDelete.length > 0) {
++                await this.#deleteMessages(messagesToDelete);
++            }
++
++            // Cleanup processed message IDs to prevent memory leak
++            // Keep only the most recent maxProcessedMessageIds entries
++            if (this.#processedMessageIds.size > this.#maxProcessedMessageIds) {
++                const idsArray = Array.from(this.#processedMessageIds);
++                const toKeep = idsArray.slice(-this.#maxProcessedMessageIds);
++                this.#processedMessageIds = new Set(toKeep);
++                debug(`Cleaned up processed message IDs (kept ${toKeep.length}, removed ${idsArray.length - toKeep.length})`);
++            }
++
++        } catch (error) {
++            logging.error('[SES Analytics] Error fetching events from SQS:', error);
++            throw error;
++        }
++    }
++
++    /**
++     * Poll SQS queue for messages
++     * @private
++     * @param {number} maxMessages - Maximum number of messages to receive (1-10)
++     * @returns {Promise<Array>} Array of SQS messages
++     */
++    async #pollSQSQueue(maxMessages = 10) {
++        try {
++            const {ReceiveMessageCommand} = require('@aws-sdk/client-sqs');
++
++            const command = new ReceiveMessageCommand({
++                QueueUrl: this.#config.queueUrl,
++                MaxNumberOfMessages: Math.min(maxMessages, 10), // SQS max is 10
++                WaitTimeSeconds: 5, // Long polling
++                VisibilityTimeout: 30 // 30 seconds to process before message becomes visible again
++            });
++
++            const response = await this.#sqsClient.send(command);
++            return response.Messages || [];
++        } catch (error) {
++            logging.error('[SES Analytics] Error polling SQS queue:', error);
++            throw error;
++        }
++    }
++
++    /**
++     * Delete messages from SQS queue after successful processing
++     * @private
++     * @param {Array} messages - Array of SQS messages to delete
++     */
++    async #deleteMessages(messages) {
++        try {
++            const {DeleteMessageCommand} = require('@aws-sdk/client-sqs');
++
++            // Delete messages in parallel
++            const deletePromises = messages.map(message =>
++                this.#sqsClient.send(new DeleteMessageCommand({
++                    QueueUrl: this.#config.queueUrl,
++                    ReceiptHandle: message.ReceiptHandle
++                }))
++            );
++
++            await Promise.all(deletePromises);
++            debug(`Deleted ${messages.length} messages from queue`);
++        } catch (error) {
++            logging.error('[SES Analytics] Error deleting messages from queue:', error);
++            // Don't throw - we don't want to fail the entire fetch if deletion fails
++            // Messages will be reprocessed due to deduplication check
++        }
++    }
++
++    /**
++     * Check if event should be included based on filters
++     * @private
++     * @param {Object} event - Normalized event
++     * @param {Object} options - Filter options
++     * @returns {boolean}
++     */
++    #shouldIncludeEvent(event, options) {
++        // Filter by timestamp range
++        if (options.begin && event.timestamp < options.begin) {
++            return false;
++        }
++
++        if (options.end && event.timestamp > options.end) {
++            return false;
++        }
++
++        // Filter by event type
++        if (options.events && options.events.length > 0) {
++            if (!options.events.includes(event.type)) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++
++    /**
++     * Normalize SES event to Ghost format
++     * @private
++     * @returns {Object|Array|null} Single event or array of events (for bulk sends with multiple recipients)
++     */
++    #normalizeEvent(sesEvent) {
++        try {
++            // SES events come in different formats depending on the source
++            // Handle both SNS notification format and raw event format
++            const event = sesEvent.Message ? JSON.parse(sesEvent.Message) : sesEvent;
++
++            const eventType = event.eventType || event.notificationType;
++            const mail = event.mail || {};
++            const messageId = mail.messageId || sesEvent.messageId;
++
++            if (!messageId) {
++                debug('Skipping event without message ID');
++                return null;
++            }
++
++            // Extract email ID from message tags (set during send)
++            const emailId = this.#extractEmailId(mail.tags, mail.headers);
++
++            // Get all recipient emails (array for bulk sends, single for personalized)
++            const recipientEmails = this.#getRecipientEmails(event);
++
++            if (!recipientEmails || recipientEmails.length === 0) {
++                debug('Skipping event without recipient emails');
++                return null;
++            }
++
++            // Map SES event type to Ghost event type
++            const ghostEventType = this.#mapSESEventType(eventType);
++
++            if (!ghostEventType) {
++                debug(`Skipping unsupported event type: ${eventType}`);
++                return null;
++            }
++
++            // Create one event per recipient (important for bulk sends)
++            const events = recipientEmails.map((recipientEmail, index) => {
++                const normalizedEvent = {
++                    id: `${messageId}-${eventType}-${index}-${Date.now()}`,
++                    type: ghostEventType,
++                    recipientEmail: recipientEmail,
++                    emailId: emailId,
++                    providerId: messageId,
++                    timestamp: new Date(event.timestamp || mail.timestamp),
++                };
++
++                // Add severity and error info for bounces
++                if (eventType === 'Bounce') {
++                    const bounce = event.bounce || {};
++                    normalizedEvent.severity = bounce.bounceType === 'Permanent' ? 'permanent' : 'temporary';
++
++                    // Find the specific bounced recipient
++                    const bouncedRecipient = bounce.bouncedRecipients?.find(r => r.emailAddress === recipientEmail) ||
++                                            bounce.bouncedRecipients?.[0];
++
++                    if (bouncedRecipient) {
++                        normalizedEvent.error = {
++                            code: bouncedRecipient.status || 550,
++                            message: bouncedRecipient.diagnosticCode || 'Email bounced'
++                        };
++                    }
++                }
++
++                // Add severity for complaints
++                if (eventType === 'Complaint') {
++                    normalizedEvent.severity = 'permanent';
++                }
++
++                return normalizedEvent;
++            });
++
++            debug(`Normalized ${events.length} event(s): ${ghostEventType} for ${recipientEmails.length} recipient(s)`);
++
++            // Return array if multiple recipients, single event otherwise
++            return events.length === 1 ? events[0] : events;
++
++        } catch (error) {
++            logging.error('[SES Analytics] Error normalizing event:', error);
++            return null;
++        }
++    }
++
++    /**
++     * Map SES event type to Ghost event type
++     * @private
++     */
++    #mapSESEventType(sesEventType) {
++        const mapping = {
++            'Send': 'delivered',
++            'Delivery': 'delivered',
++            'Open': 'opened',
++            'Bounce': 'failed',
++            'Complaint': 'complained',
++            'Reject': 'failed'
++        };
++
++        return mapping[sesEventType] || null;
++    }
++
++    /**
++     * Extract Ghost email ID from message tags or headers
++     * @private
++     */
++    #extractEmailId(tags, headers) {
++        // Check tags first (preferred method)
++        if (tags && typeof tags === 'object') {
++            if (tags['email-id']) {
++                // Handle both array and string formats
++                const emailId = tags['email-id'];
++                return Array.isArray(emailId) ? emailId[0] : emailId;
++            }
++            // Handle tags as array of {name, value} objects
++            if (Array.isArray(tags)) {
++                const emailIdTag = tags.find(tag => tag.Name === 'email-id');
++                if (emailIdTag) {
++                    return emailIdTag.Value;
++                }
++            }
++        }
++
++        // Fallback to headers
++        if (headers && Array.isArray(headers)) {
++            const emailIdHeader = headers.find(h => h.name === 'X-Ghost-Email-Id');
++            if (emailIdHeader) {
++                return emailIdHeader.value;
++            }
++        }
++
++        return null;
++    }
++
++    /**
++     * Get ALL recipient emails from SES event (supports bulk sends with multiple recipients)
++     * @private
++     * @returns {Array<string>} Array of recipient email addresses
++     */
++    #getRecipientEmails(event) {
++        // Try different locations where recipients might be
++        // For bulk sends, SES events can have multiple recipients
++
++        // Delivery events: recipients array
++        if (event.delivery && event.delivery.recipients && event.delivery.recipients.length > 0) {
++            return event.delivery.recipients;
++        }
++
++        // Mail destination (used for most event types)
++        if (event.mail && event.mail.destination && event.mail.destination.length > 0) {
++            return event.mail.destination;
++        }
++
++        // Bounce events: bouncedRecipients array
++        if (event.bounce && event.bounce.bouncedRecipients && event.bounce.bouncedRecipients.length > 0) {
++            return event.bounce.bouncedRecipients.map(r => r.emailAddress);
++        }
++
++        // Complaint events: complainedRecipients array
++        if (event.complaint && event.complaint.complainedRecipients && event.complaint.complainedRecipients.length > 0) {
++            return event.complaint.complainedRecipients.map(r => r.emailAddress);
++        }
++
++        return [];
++    }
++}
++
++module.exports = EmailAnalyticsProviderSES;
+diff --git a/ghost/core/core/server/services/email-analytics/email-analytics-service.ts b/ghost/core/core/server/services/email-analytics/email-analytics-service.ts
+index 8946731409..d29e9f9d3d 100644
+--- a/ghost/core/core/server/services/email-analytics/email-analytics-service.ts
++++ b/ghost/core/core/server/services/email-analytics/email-analytics-service.ts
+@@ -73,7 +73,7 @@ export type EmailAnalyticsFetchResult = {
+   interrupted?: boolean;
+ };
+ 
+-type FetchEvents = (options: {
++export type FetchEvents = (options: {
+   batchHandler: (events: any[]) => Promise<void>;
+   begin: Date;
+   end: Date;
+diff --git a/ghost/core/core/server/services/email-analytics/index.ts b/ghost/core/core/server/services/email-analytics/index.ts
+index eb618215e0..550275b7af 100644
+--- a/ghost/core/core/server/services/email-analytics/index.ts
++++ b/ghost/core/core/server/services/email-analytics/index.ts
+@@ -29,6 +29,10 @@ import { GIFT_DELIVERY_EMAIL_TAG } from '../gifts/constants';
+ import EmailAnalyticsFetchLatestJob from './jobs/email-analytics-fetch-latest-job';
+ import EmailAnalyticsAutomationFetchLatestJob from './jobs/email-analytics-automation-fetch-latest-job';
+ import EmailAnalyticsGiftFetchLatestJob from './jobs/email-analytics-gift-fetch-latest-job';
++import type {FetchEvents} from './email-analytics-service';
++import errors from '@tryghost/errors';
++// @ts-expect-error This legacy provider is JavaScript and has no type declarations.
++import EmailAnalyticsProviderSES from './email-analytics-provider-ses';
+ 
+ let newsletters: EmailAnalyticsServiceWrapper | undefined;
+ let automations: EmailAnalyticsServiceWrapper | undefined;
+@@ -148,6 +152,30 @@ export const init = ({
+     help: 'Count of member stats aggregations',
+   });
+ 
++  type SESAnalyticsConfig = {
++    queueUrl?: string;
++    region?: string;
++    accessKeyId?: string;
++    secretAccessKey?: string;
++  };
++  const emailConfig = config.get('adapters:email') as
++    | {active?: string; ses?: SESAnalyticsConfig}
++    | undefined;
++  const sesAnalyticsConfig = (config.get('emailAnalytics:ses') || emailConfig?.ses) as
++    | SESAnalyticsConfig
++    | undefined;
++  let newsletterFetchEvents: FetchEvents | undefined;
++
++  if (emailConfig?.active === 'ses') {
++    if (!sesAnalyticsConfig?.queueUrl) {
++      throw new errors.IncorrectUsageError({
++        message: 'SES email analytics requires emailAnalytics.ses.queueUrl configuration',
++      });
++    }
++    const sesProvider = new EmailAnalyticsProviderSES({config: sesAnalyticsConfig});
++    newsletterFetchEvents = ({batchHandler, ...options}) => sesProvider.fetchLatest(batchHandler, options);
++  }
++
+   newsletters = new EmailAnalyticsServiceWrapper({
+     logName: 'newsletters',
+     jobType: EmailAnalyticsFetchLatestJob.type,
+@@ -170,6 +198,7 @@ export const init = ({
+     },
+     metrics,
+     settingsCache,
++    fetchEvents: newsletterFetchEvents,
+     createEventProcessor: () =>
+       new NewsletterEmailAnalyticsBatchProcessor({
+         config,
+diff --git a/ghost/core/core/server/services/email-service/email-service-wrapper.js b/ghost/core/core/server/services/email-service/email-service-wrapper.js
+index e6ba404bfa..2b88b69d72 100644
+--- a/ghost/core/core/server/services/email-service/email-service-wrapper.js
++++ b/ghost/core/core/server/services/email-service/email-service-wrapper.js
+@@ -1,5 +1,6 @@
+ const assert = require('node:assert/strict');
+ const debug = require('@tryghost/debug')('i18n');
++const logging = require('@tryghost/logging');
+ const url = require('../../api/endpoints/utils/serializers/output/utils/url');
+ const events = require('../../lib/common/events');
+ 
+@@ -63,12 +64,12 @@ class EmailServiceWrapper {
+     const emailAnalyticsJobs = require('../email-analytics/jobs');
+     const { cachedImageSizeFromUrl } = require('../../lib/image');
+ 
+-    // Mailgun client instance for email provider
+-    const mailgunClient = new MailgunClient({
+-      config: configService,
+-      settings: settingsCache,
+-      labs,
+-    });
++    const emailConfig = configService.get('adapters:email');
++    const activeProvider = emailConfig?.active || 'mailgun';
++    const errorHandler = (error) => {
++      logging.info(`Capturing error for ${activeProvider} email provider service`);
++      sentry.captureException(error);
++    };
+     const i18nLanguage = settingsCache.get('locale') || 'en';
+     const i18n = i18nLib(i18nLanguage, 'ghost');
+ 
+@@ -77,10 +78,16 @@ class EmailServiceWrapper {
+       i18n.changeLanguage(model.get('value'));
+     });
+ 
+-    const mailgunEmailProvider = new MailgunEmailProvider({
+-      mailgunClient,
+-      config: configService,
+-    });
++    let emailProvider;
++    if (activeProvider === 'ses') {
++      const SESEmailProvider = require('../../adapters/email/ses');
++      emailProvider = new SESEmailProvider({ ...(emailConfig.ses || {}), errorHandler });
++      logging.info('Using Amazon SES email provider');
++    } else {
++      const mailgunClient = new MailgunClient({ config: configService, settings: settingsCache, labs });
++      emailProvider = new MailgunEmailProvider({ mailgunClient, config: configService, errorHandler });
++      logging.info('Using Mailgun email provider');
++    }
+ 
+     const emailRenderer = new EmailRenderer({
+       settingsCache,
+@@ -106,7 +113,7 @@ class EmailServiceWrapper {
+     });
+ 
+     const sendingService = new SendingService({
+-      emailProvider: mailgunEmailProvider,
++      emailProvider,
+       emailRenderer,
+       senderPolicy,
+       sentry,
+diff --git a/ghost/core/core/shared/config/defaults.json b/ghost/core/core/shared/config/defaults.json
+index 64dfaf1530..f869552a7b 100644
+--- a/ghost/core/core/shared/config/defaults.json
++++ b/ghost/core/core/shared/config/defaults.json
+@@ -45,7 +45,12 @@
+     "defaultSettings": "core/server/data/schema/default-settings/default-settings",
+     "assetSrc": "core/frontend/src"
+   },
+-  "adapters": {
++    "adapters": {
++        "email": {
++            "active": "mailgun",
++            "mailgun": {},
++            "ses": {}
++        },
+     "sso": {
+       "active": "DefaultSSOAdapter"
+     },
+diff --git a/ghost/core/test/unit/server/adapters/email/email-provider-base.test.js b/ghost/core/test/unit/server/adapters/email/email-provider-base.test.js
+new file mode 100644
+index 0000000000..177dfc5a54
+--- /dev/null
++++ b/ghost/core/test/unit/server/adapters/email/email-provider-base.test.js
+@@ -0,0 +1,77 @@
++const should = require('should');
++const EmailProviderBase = require('../../../../../core/server/adapters/email/email-provider-base');
++
++describe('EmailProviderBase', function () {
++    describe('constructor', function () {
++        it('sets requiredFns property', function () {
++            const base = new EmailProviderBase({});
++
++            should.exist(base.requiredFns);
++            base.requiredFns.should.be.an.Array();
++            base.requiredFns.should.containEql('send');
++        });
++
++        it('stores config', function () {
++            const config = {domain: 'test.com', apiKey: 'key-123'};
++            const base = new EmailProviderBase(config);
++
++            should.exist(base.config);
++            base.config.should.equal(config);
++        });
++
++        it('handles missing config', function () {
++            const base = new EmailProviderBase();
++
++            should.exist(base.config);
++            base.config.should.eql({});
++        });
++    });
++
++    describe('send method', function () {
++        it('is defined', function () {
++            const base = new EmailProviderBase({});
++
++            base.send.should.be.a.Function();
++        });
++
++        it('throws error when not implemented', async function () {
++            const base = new EmailProviderBase({});
++            const emailData = {
++                subject: 'Test',
++                html: '<p>Test</p>',
++                plaintext: 'Test',
++                recipients: [{email: 'test@example.com'}]
++            };
++
++            await base.send(emailData).should.be.rejected();
++        });
++
++        it('throws error with descriptive message', async function () {
++            const base = new EmailProviderBase({});
++
++            try {
++                await base.send({});
++                should.fail('Should have thrown an error');
++            } catch (error) {
++                error.message.should.match(/send\(\) must be implemented by email provider adapter/);
++            }
++        });
++    });
++
++    describe('module exports', function () {
++        it('can be required', function () {
++            const BaseClass = require('../../../../../core/server/adapters/email/email-provider-base');
++
++            should.exist(BaseClass);
++            BaseClass.should.be.a.Function();
++        });
++
++        it('can be instantiated', function () {
++            const BaseClass = require('../../../../../core/server/adapters/email/email-provider-base');
++            const instance = new BaseClass({});
++
++            should.exist(instance);
++            instance.should.be.instanceOf(EmailProviderBase);
++        });
++    });
++});
+diff --git a/ghost/core/test/unit/server/adapters/email/ses/index.test.js b/ghost/core/test/unit/server/adapters/email/ses/index.test.js
+new file mode 100644
+index 0000000000..2d470113c1
+--- /dev/null
++++ b/ghost/core/test/unit/server/adapters/email/ses/index.test.js
+@@ -0,0 +1,614 @@
++const should = require('should');
++const sinon = require('sinon');
++const Module = require('module');
++const SESEmailProvider = require('../../../../../../core/server/adapters/email/ses');
++const EmailProviderBase = require('../../../../../../core/server/adapters/email/email-provider-base');
++
++describe('SES Email Provider Adapter', function () {
++    let sesClient;
++    let errorHandler;
++    let sandbox;
++    let SendRawEmailCommand;
++
++    beforeEach(function () {
++        sandbox = sinon.createSandbox();
++
++        // Mock AWS SDK - SendRawEmailCommand constructor captures input
++        SendRawEmailCommand = sandbox.stub().callsFake(function (input) {
++            return {input};
++        });
++
++        // Mock SES client
++        sesClient = {
++            send: sandbox.stub().resolves({MessageId: 'test-message-id-123'})
++        };
++
++        errorHandler = sandbox.stub();
++
++        // Mock the AWS SDK require
++        const mockAwsSdk = {
++            SESClient: sandbox.stub().returns(sesClient),
++            SendRawEmailCommand
++        };
++
++        const originalLoad = Module._load;
++        sandbox.stub(Module, '_load').callsFake(function (request, _parent) {
++            if (request === '@aws-sdk/client-ses') {
++                return mockAwsSdk;
++            }
++            // Delegate to original for all other modules
++            return originalLoad.apply(this, arguments);
++        });
++    });
++
++    afterEach(function () {
++        sandbox.restore();
++    });
++
++    describe('Constructor', function () {
++        it('should extend EmailProviderBase', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            should.exist(adapter);
++            adapter.should.be.instanceOf(EmailProviderBase);
++        });
++
++        it('should throw error if ses config is missing', function () {
++            try {
++                new SESEmailProvider({});
++                throw new Error('Should have thrown an error');
++            } catch (err) {
++                err.message.should.match(/SES adapter requires region/);
++            }
++        });
++
++        it('should throw error if region is missing', function () {
++            try {
++                new SESEmailProvider({
++                    ses: {
++                        fromEmail: 'test@example.com'
++                    }
++                });
++                throw new Error('Should have thrown an error');
++            } catch (err) {
++                err.message.should.match(/SES adapter requires region/);
++            }
++        });
++
++        it('should throw error if fromEmail is missing', function () {
++            try {
++                new SESEmailProvider({
++                    ses: {
++                        region: 'us-east-1'
++                    }
++                });
++                throw new Error('Should have thrown an error');
++            } catch (err) {
++                err.message.should.match(/SES adapter requires fromEmail/);
++            }
++        });
++
++        it('should create SES client with region only', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-west-2',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            should.exist(adapter);
++        });
++
++        it('should create SES client with credentials', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    accessKeyId: 'test-key-id',
++                    secretAccessKey: 'test-secret-key',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            should.exist(adapter);
++        });
++
++        it('should store errorHandler from config', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com'
++                },
++                errorHandler
++            });
++
++            should.exist(adapter);
++            // Error handler will be tested in send() error cases
++        });
++
++        it('should work without errorHandler (optional)', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            should.exist(adapter);
++        });
++
++        it('should throw helpful error if AWS SDK not installed', function () {
++            sandbox.restore(); // Remove our mock
++
++            // Mock require to throw MODULE_NOT_FOUND
++            const requireStub = sandbox.stub(Module, '_load');
++            requireStub.callsFake(function (request) {
++                if (request === '@aws-sdk/client-ses') {
++                    const err = new Error('Cannot find module');
++                    err.code = 'MODULE_NOT_FOUND';
++                    throw err;
++                }
++                return requireStub.wrappedMethod.apply(this, arguments);
++            });
++
++            try {
++                new SESEmailProvider({
++                    ses: {
++                        region: 'us-east-1',
++                        fromEmail: 'test@example.com'
++                    }
++                });
++                throw new Error('Should have thrown an error');
++            } catch (err) {
++                err.message.should.match(/AWS SDK not installed/);
++                err.message.should.match(/yarn add @aws-sdk\/client-ses/);
++            } finally {
++                sandbox.restore();
++            }
++        });
++    });
++
++    describe('send()', function () {
++        let adapter;
++        let emailData;
++        let sendOptions;
++
++        beforeEach(function () {
++            adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'default@example.com',
++                    configurationSet: 'test-config-set'
++                },
++                errorHandler
++            });
++
++            emailData = {
++                subject: 'Test Email',
++                html: '<p>Hello World</p>',
++                plaintext: 'Hello World',
++                from: 'test@example.com',
++                replyTo: 'reply@example.com',
++                emailId: 'test-email-123',
++                recipients: [
++                    {email: 'user1@example.com'},
++                    {email: 'user2@example.com'}
++                ],
++                replacementDefinitions: []
++            };
++
++            sendOptions = {
++                openTrackingEnabled: true,
++                clickTrackingEnabled: true
++            };
++        });
++
++        it('should send email via SES client', async function () {
++            const result = await adapter.send(emailData, sendOptions);
++
++            sesClient.send.calledOnce.should.be.true();
++            result.should.deepEqual({id: 'test-message-id-123'});
++        });
++
++        it('should build MIME email with correct headers', async function () {
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            const rawMessage = command.RawMessage.Data.toString();
++
++            rawMessage.should.match(/From: test@example.com/);
++            rawMessage.should.match(/Subject: Test Email/);
++            rawMessage.should.match(/Reply-To: reply@example.com/);
++            rawMessage.should.match(/MIME-Version: 1.0/);
++        });
++
++        it('should build MIME email without reply-to if not provided', async function () {
++            delete emailData.replyTo;
++
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            const rawMessage = command.RawMessage.Data.toString();
++
++            rawMessage.should.not.match(/Reply-To:/);
++        });
++
++        it('should include both HTML and plaintext in MIME', async function () {
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            const rawMessage = command.RawMessage.Data.toString();
++
++            rawMessage.should.match(/Content-Type: text\/plain/);
++            rawMessage.should.match(/Hello=20World/); // plaintext (quoted-printable encoded)
++            rawMessage.should.match(/Content-Type: text\/html/);
++            rawMessage.should.match(/<p>Hello=20World<\/p>/); // html (quoted-printable encoded)
++        });
++
++        it('should use from address from email data', async function () {
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            command.Source.should.equal('test@example.com');
++        });
++
++        it('should use default from address if not provided', async function () {
++            delete emailData.from;
++
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            command.Source.should.equal('default@example.com');
++        });
++
++        it('should include all recipients in Destinations', async function () {
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            command.Destinations.should.deepEqual([
++                'user1@example.com',
++                'user2@example.com'
++            ]);
++        });
++
++        it('should include configuration set', async function () {
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            command.ConfigurationSetName.should.equal('test-config-set');
++        });
++
++        it('should tag email with emailId', async function () {
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            command.Tags.should.deepEqual([
++                {
++                    Name: 'email-id',
++                    Value: 'test-email-123'
++                }
++            ]);
++        });
++
++        it('should tag with "unknown" if emailId not provided', async function () {
++            delete emailData.emailId;
++
++            await adapter.send(emailData, sendOptions);
++
++            const command = SendRawEmailCommand.firstCall.args[0];
++            command.Tags[0].Value.should.equal('unknown');
++        });
++
++        it('should chunk recipients into batches of 50', async function () {
++            // Create 100 recipients
++            emailData.recipients = Array.from({length: 100}, (_, i) => ({
++                email: `user${i}@example.com`
++            }));
++
++            await adapter.send(emailData, sendOptions);
++
++            // Should have called send twice (100 / 50 = 2)
++            sesClient.send.callCount.should.equal(2);
++        });
++
++        it('should return first message ID from batches', async function () {
++            sesClient.send.onFirstCall().resolves({MessageId: 'first-id'});
++            sesClient.send.onSecondCall().resolves({MessageId: 'second-id'});
++
++            emailData.recipients = Array.from({length: 100}, (_, i) => ({
++                email: `user${i}@example.com`
++            }));
++
++            const result = await adapter.send(emailData, sendOptions);
++
++            result.id.should.equal('first-id');
++        });
++
++        it('should throw EmailError on SES API error', async function () {
++            const sesError = new Error('MessageRejected');
++            sesError.name = 'MessageRejected';
++            sesError.code = 'MessageRejected';
++            sesError.$metadata = {httpStatusCode: 400};
++
++            sesClient.send.rejects(sesError);
++
++            try {
++                await adapter.send(emailData, sendOptions);
++                throw new Error('Should have thrown EmailError');
++            } catch (err) {
++                err.name.should.equal('EmailError');
++                err.statusCode.should.equal(400);
++                err.message.should.match(/MessageRejected/);
++                err.code.should.equal('BULK_EMAIL_SEND_FAILED');
++            }
++        });
++
++        it('should call errorHandler on send failure', async function () {
++            const sesError = new Error('Service Error');
++            sesError.$metadata = {httpStatusCode: 500};
++
++            sesClient.send.rejects(sesError);
++
++            try {
++                await adapter.send(emailData, sendOptions);
++            } catch (err) {
++                errorHandler.calledOnce.should.be.true();
++                errorHandler.firstCall.args[0].should.have.property('name', 'EmailError');
++            }
++        });
++
++        it('should not call errorHandler if not provided', async function () {
++            const adapterWithoutHandler = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            sesClient.send.rejects(new Error('Test error'));
++
++            try {
++                await adapterWithoutHandler.send(emailData, sendOptions);
++            } catch (err) {
++                // Should not throw additional errors
++                err.name.should.equal('EmailError');
++            }
++        });
++
++        it('should redact PII from error details', async function () {
++            const sesError = new Error('Sensitive error with email@example.com');
++            sesError.$metadata = {httpStatusCode: 400};
++
++            sesClient.send.rejects(sesError);
++
++            try {
++                await adapter.send(emailData, sendOptions);
++            } catch (err) {
++                // errorDetails should not contain recipient emails
++                err.errorDetails.should.not.match(/user1@example.com/);
++                err.errorDetails.should.not.match(/user2@example.com/);
++                // But should contain recipient count
++                err.errorDetails.should.match(/recipientCount/);
++            }
++        });
++
++        it('should truncate error messages longer than 2000 chars', async function () {
++            const longMessage = 'x'.repeat(3000);
++            const sesError = new Error(longMessage);
++            sesError.$metadata = {httpStatusCode: 400};
++
++            sesClient.send.rejects(sesError);
++
++            try {
++                await adapter.send(emailData, sendOptions);
++            } catch (err) {
++                err.message.length.should.be.belowOrEqual(2000);
++            }
++        });
++
++        it('should default to status 500 if no HTTP status in error', async function () {
++            const sesError = new Error('Unknown error');
++            // No $metadata property
++
++            sesClient.send.rejects(sesError);
++
++            try {
++                await adapter.send(emailData, sendOptions);
++            } catch (err) {
++                err.statusCode.should.equal(500);
++            }
++        });
++    });
++
++    describe('getMaximumRecipients()', function () {
++        it('should return 50 (SES bulk send limit)', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            const maxRecipients = adapter.getMaximumRecipients();
++
++            maxRecipients.should.equal(50);
++        });
++    });
++
++    describe('getTargetDeliveryWindow()', function () {
++        it('should return 3600 seconds (1 hour)', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            const deliveryWindow = adapter.getTargetDeliveryWindow();
++
++            deliveryWindow.should.equal(3600);
++        });
++    });
++
++    describe('Adapter Contract', function () {
++        it('should have required send method', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            adapter.should.have.property('send');
++            adapter.send.should.be.a.Function();
++        });
++
++        it('should have requiredFns array with send', function () {
++            const adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com'
++                }
++            });
++
++            adapter.requiredFns.should.be.an.Array();
++            adapter.requiredFns.should.containEql('send');
++        });
++    });
++
++    describe('Personalization Detection (Round 5 Fix)', function () {
++        let adapter;
++        let emailData;
++
++        beforeEach(function () {
++            adapter = new SESEmailProvider({
++                ses: {
++                    region: 'us-east-1',
++                    fromEmail: 'test@example.com',
++                    configurationSet: 'test-config'
++                }
++            });
++
++            emailData = {
++                subject: 'Test Newsletter',
++                html: '<p>Hello %%{name}%%</p>',
++                plaintext: 'Hello %%{name}%%',
++                from: 'test@example.com',
++                emailId: 'test-email-123',
++                recipients: []
++            };
++        });
++
++        it('should use bulk BCC path when only required system tokens present', async function () {
++            // Only list_unsubscribe token (required system token)
++            emailData.recipients = [
++                {
++                    email: 'user1@example.com',
++                    replacements: [{id: 'list_unsubscribe', value: 'https://unsubscribe.com'}]
++                },
++                {
++                    email: 'user2@example.com',
++                    replacements: [{id: 'list_unsubscribe', value: 'https://unsubscribe.com'}]
++                }
++            ];
++
++            await adapter.send(emailData);
++
++            // Should send ONE bulk email with BCC
++            sesClient.send.callCount.should.equal(1);
++
++            // Verify BCC header exists
++            const callArgs = sesClient.send.getCall(0).args[0];
++            const rawMessage = Buffer.from(callArgs.input.RawMessage.Data).toString();
++            rawMessage.should.match(/^Bcc: user1@example\.com, user2@example\.com$/m);
++        });
++
++        it('should use personalized path when name token present', async function () {
++            // list_unsubscribe + name token (personalization)
++            emailData.recipients = [
++                {
++                    email: 'user1@example.com',
++                    replacements: [
++                        {id: 'list_unsubscribe', value: 'https://unsubscribe.com'},
++                        {id: 'name', value: 'Alice'}
++                    ]
++                },
++                {
++                    email: 'user2@example.com',
++                    replacements: [
++                        {id: 'list_unsubscribe', value: 'https://unsubscribe.com'},
++                        {id: 'name', value: 'Bob'}
++                    ]
++                }
++            ];
++
++            await adapter.send(emailData);
++
++            // Should send TWO personalized emails
++            sesClient.send.callCount.should.equal(2);
++
++            // Verify To headers (not BCC)
++            const call1Args = sesClient.send.getCall(0).args[0];
++            const message1 = Buffer.from(call1Args.input.RawMessage.Data).toString();
++            message1.should.match(/^To: user1@example\.com$/m);
++
++            const call2Args = sesClient.send.getCall(1).args[0];
++            const message2 = Buffer.from(call2Args.input.RawMessage.Data).toString();
++            message2.should.match(/^To: user2@example\.com$/m);
++        });
++
++        it('should use bulk path when recipients have no replacements', async function () {
++            emailData.recipients = [
++                {email: 'user1@example.com', replacements: []},
++                {email: 'user2@example.com', replacements: []}
++            ];
++
++            await adapter.send(emailData);
++
++            // Should send ONE bulk email
++            sesClient.send.callCount.should.equal(1);
++        });
++
++        it('should use personalized path when email token present', async function () {
++            emailData.recipients = [
++                {
++                    email: 'user1@example.com',
++                    replacements: [
++                        {id: 'list_unsubscribe', value: 'https://unsubscribe.com'},
++                        {id: 'email', value: 'user1@example.com'}
++                    ]
++                }
++            ];
++
++            await adapter.send(emailData);
++
++            // Should send personalized email
++            sesClient.send.callCount.should.equal(1);
++
++            const callArgs = sesClient.send.getCall(0).args[0];
++            const message = Buffer.from(callArgs.input.RawMessage.Data).toString();
++            message.should.match(/^To: user1@example\.com$/m);
++        });
++
++        it('should include undisclosed-recipients To header in bulk sends', async function () {
++            emailData.recipients = [
++                {
++                    email: 'user1@example.com',
++                    replacements: [{id: 'list_unsubscribe', value: 'https://unsubscribe.com'}]
++                }
++            ];
++
++            await adapter.send(emailData);
++
++            const callArgs = sesClient.send.getCall(0).args[0];
++            const message = Buffer.from(callArgs.input.RawMessage.Data).toString();
++
++            // Should have undisclosed-recipients To header
++            message.should.match(/^To: undisclosed-recipients:;$/m);
++        });
++    });
++});
+
+diff --git a/ghost/core/core/server/services/email-analytics/index.js b/ghost/core/core/server/services/email-analytics/index.js
+--- a/ghost/core/core/server/services/email-analytics/index.js
++++ b/ghost/core/core/server/services/email-analytics/index.js
+@@ -1,175 +1,233 @@
+ "use strict";
+-var __importDefault = (this && this.__importDefault) || function (mod) {
+-    return (mod && mod.__esModule) ? mod : { "default": mod };
++var __create = Object.create;
++var __defProp = Object.defineProperty;
++var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
++var __getOwnPropNames = Object.getOwnPropertyNames;
++var __getProtoOf = Object.getPrototypeOf;
++var __hasOwnProp = Object.prototype.hasOwnProperty;
++var __export = (target, all) => {
++  for (var name in all)
++    __defProp(target, name, { get: all[name], enumerable: true });
+ };
+-Object.defineProperty(exports, "__esModule", { value: true });
+-exports.init = void 0;
+-exports.getNewsletters = getNewsletters;
+-exports.getAutomations = getAutomations;
+-exports.getGifts = getGifts;
+-const strict_1 = __importDefault(require("node:assert/strict"));
+-const email_analytics_service_wrapper_1 = require("./email-analytics-service-wrapper");
+-// @ts-expect-error This module lacks type definitions.
+-const newsletter_email_analytics_batch_processor_1 = require("./newsletter-email-analytics-batch-processor");
+-// @ts-expect-error This module lacks type definitions.
+-const newsletter_email_analytics_batch_processor_2 = require("./newsletter-email-analytics-batch-processor");
+-// @ts-expect-error This module lacks type definitions.
+-const newsletter_email_event_storage_1 = __importDefault(require("../email-service/newsletter-email-event-storage"));
+-// @ts-expect-error This module lacks type definitions.
+-const email_event_processor_1 = __importDefault(require("../email-service/email-event-processor"));
+-const queries_1 = require("./lib/queries");
+-const constants_1 = require("../member-welcome-emails/constants");
+-const automation_email_analytics_batch_processor_1 = require("./automation-email-analytics-batch-processor");
+-const gift_email_analytics_batch_processor_1 = require("./gift-email-analytics-batch-processor");
+-const constants_2 = require("../gifts/constants");
+-const email_analytics_fetch_latest_job_1 = __importDefault(require("./jobs/email-analytics-fetch-latest-job"));
+-const email_analytics_automation_fetch_latest_job_1 = __importDefault(require("./jobs/email-analytics-automation-fetch-latest-job"));
+-const email_analytics_gift_fetch_latest_job_1 = __importDefault(require("./jobs/email-analytics-gift-fetch-latest-job"));
++var __copyProps = (to, from, except, desc) => {
++  if (from && typeof from === "object" || typeof from === "function") {
++    for (let key of __getOwnPropNames(from))
++      if (!__hasOwnProp.call(to, key) && key !== except)
++        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
++  }
++  return to;
++};
++var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
++  // If the importer is in node compatibility mode or this is not an ESM
++  // file that has been converted to a CommonJS file using a Babel-
++  // compatible transform (i.e. "__esModule" has not been set), then set
++  // "default" to the CommonJS "module.exports" for node compatibility.
++  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
++  mod
++));
++var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
++var index_exports = {};
++__export(index_exports, {
++  getAutomations: () => getAutomations,
++  getGifts: () => getGifts,
++  getNewsletters: () => getNewsletters,
++  init: () => init
++});
++module.exports = __toCommonJS(index_exports);
++var import_strict = __toESM(require("node:assert/strict"));
++var import_email_analytics_service_wrapper = require("./email-analytics-service-wrapper");
++var import_newsletter_email_analytics_batch_processor = require("./newsletter-email-analytics-batch-processor");
++var import_newsletter_email_analytics_batch_processor2 = require("./newsletter-email-analytics-batch-processor");
++var import_newsletter_email_event_storage = __toESM(require("../email-service/newsletter-email-event-storage"));
++var import_email_event_processor = __toESM(require("../email-service/email-event-processor"));
++var import_queries = require("./lib/queries");
++var import_constants = require("../member-welcome-emails/constants");
++var import_automation_email_analytics_batch_processor = require("./automation-email-analytics-batch-processor");
++var import_gift_email_analytics_batch_processor = require("./gift-email-analytics-batch-processor");
++var import_constants2 = require("../gifts/constants");
++var import_email_analytics_fetch_latest_job = __toESM(require("./jobs/email-analytics-fetch-latest-job"));
++var import_email_analytics_automation_fetch_latest_job = __toESM(require("./jobs/email-analytics-automation-fetch-latest-job"));
++var import_email_analytics_gift_fetch_latest_job = __toESM(require("./jobs/email-analytics-gift-fetch-latest-job"));
++var import_errors = __toESM(require("@tryghost/errors"));
++var import_email_analytics_provider_ses = __toESM(require("./email-analytics-provider-ses"));
+ let newsletters;
+ let automations;
+ let gifts;
+ function getNewsletters() {
+-    (0, strict_1.default)(newsletters, 'Newsletter email analytics should be initialized');
+-    return newsletters;
++  (0, import_strict.default)(newsletters, "Newsletter email analytics should be initialized");
++  return newsletters;
+ }
+ function getAutomations() {
+-    (0, strict_1.default)(automations, 'Automation email analytics should be initialized');
+-    return automations;
++  (0, import_strict.default)(automations, "Automation email analytics should be initialized");
++  return automations;
+ }
+ function getGifts() {
+-    (0, strict_1.default)(gifts, 'Gift email analytics should be initialized');
+-    return gifts;
++  (0, import_strict.default)(gifts, "Gift email analytics should be initialized");
++  return gifts;
+ }
+ function registerShutdownTasks(ghostServer) {
+-    if (!ghostServer) {
+-        return;
+-    }
+-    for (const [name, wrapper] of [
+-        ['newsletters', newsletters],
+-        ['automations', automations],
+-        ['gifts', gifts],
+-    ]) {
+-        ghostServer.registerPreStopTask(() => wrapper?.onPreStop(), `Email analytics: ${name} (stop fetching)`);
+-    }
++  if (!ghostServer) {
++    return;
++  }
++  for (const [name, wrapper] of [
++    ["newsletters", newsletters],
++    ["automations", automations],
++    ["gifts", gifts]
++  ]) {
++    ghostServer.registerPreStopTask(
++      () => wrapper?.onPreStop(),
++      `Email analytics: ${name} (stop fetching)`
++    );
++  }
+ }
+-const init = ({ automationsApi, config, db, domainEvents, emailSuppressionList, ghostServer, giftDeliveryService, membersRepository, models: { Email, EmailRecipientFailure, EmailSpamComplaintEvent }, metrics, prometheusClient, settingsCache, }) => {
+-    if (newsletters) {
+-        // An in-process restart (test harness) keeps these instances but boots a
+-        // new server, whose stop must signal them and whose start re-arms them.
+-        for (const wrapper of [newsletters, automations, gifts]) {
+-            wrapper?.onStart();
+-        }
+-        registerShutdownTasks(ghostServer);
+-        return;
++const init = ({
++  automationsApi,
++  config,
++  db,
++  domainEvents,
++  emailSuppressionList,
++  ghostServer,
++  giftDeliveryService,
++  membersRepository,
++  models: { Email, EmailRecipientFailure, EmailSpamComplaintEvent },
++  metrics,
++  prometheusClient,
++  settingsCache
++}) => {
++  if (newsletters) {
++    for (const wrapper of [newsletters, automations, gifts]) {
++      wrapper?.onStart();
+     }
+-    const queries = new queries_1.Queries(db.knex);
+-    const newsletterEmailEventProcessor = new email_event_processor_1.default({
+-        domainEvents,
+-        db,
+-        eventStorage: new newsletter_email_event_storage_1.default({
+-            config,
+-            db,
+-            membersRepository,
+-            models: {
+-                Email,
+-                EmailRecipientFailure,
+-                EmailSpamComplaintEvent,
+-            },
+-            emailSuppressionList,
+-            prometheusClient,
+-        }),
+-        prometheusClient,
+-    });
+-    const newsletterMailgunTags = ['bulk-email'];
+-    const automationMailgunTags = [constants_1.AUTOMATION_EMAIL_TAG];
+-    const giftMailgunTags = [constants_2.GIFT_DELIVERY_EMAIL_TAG];
+-    const mailgunTagFromConfig = config.get('bulkEmail:mailgun:tag');
+-    if (mailgunTagFromConfig) {
+-        newsletterMailgunTags.push(mailgunTagFromConfig);
+-        automationMailgunTags.push(mailgunTagFromConfig);
+-        giftMailgunTags.push(mailgunTagFromConfig);
+-    }
+-    prometheusClient?.registerCounter({
+-        name: newsletter_email_analytics_batch_processor_1.AGGREGATE_MEMBER_STATS_METRIC_NAME,
+-        help: 'Count of member stats aggregations',
+-    });
+-    newsletters = new email_analytics_service_wrapper_1.EmailAnalyticsServiceWrapper({
+-        logName: 'newsletters',
+-        jobType: email_analytics_fetch_latest_job_1.default.type,
+-        config,
+-        queries,
+-        mailgunTags: newsletterMailgunTags,
+-        jobNames: {
+-            latestNonOpened: 'email-analytics-latest-others',
+-            missing: 'email-analytics-missing',
+-            latestOpened: 'email-analytics-latest-opened',
+-            scheduled: 'email-analytics-scheduled',
+-        },
+-        cursorSeed: {
+-            tableName: 'email_recipients',
+-            eventColumns: {
+-                delivered: 'delivered_at',
+-                opened: 'opened_at',
+-                failed: 'failed_at',
+-            },
+-        },
+-        metrics,
+-        settingsCache,
+-        createEventProcessor: () => new newsletter_email_analytics_batch_processor_2.NewsletterEmailAnalyticsBatchProcessor({
+-            config,
+-            emailEventProcessor: newsletterEmailEventProcessor,
+-            prometheusClient,
+-            queries,
+-        }),
+-    });
+-    automations = new email_analytics_service_wrapper_1.EmailAnalyticsServiceWrapper({
+-        logName: 'automations',
+-        jobType: email_analytics_automation_fetch_latest_job_1.default.type,
+-        config,
+-        queries,
+-        mailgunTags: automationMailgunTags,
+-        jobNames: {
+-            latestNonOpened: 'email-analytics-automation-latest-others',
+-            missing: 'email-analytics-automation-missing',
+-            latestOpened: 'email-analytics-automation-latest-opened',
+-            scheduled: 'email-analytics-automation-scheduled',
+-        },
+-        cursorSeed: {
+-            tableName: 'automated_email_recipients',
+-            eventColumns: {
+-                delivered: 'delivered_at',
+-                opened: 'opened_at',
+-            },
+-        },
+-        metrics,
+-        settingsCache,
+-        createEventProcessor: () => new automation_email_analytics_batch_processor_1.AutomationEmailAnalyticsBatchProcessor({
+-            automationsApi,
+-        }),
+-    });
+-    gifts = new email_analytics_service_wrapper_1.EmailAnalyticsServiceWrapper({
+-        logName: 'gifts',
+-        jobType: email_analytics_gift_fetch_latest_job_1.default.type,
+-        config,
+-        queries,
+-        mailgunTags: giftMailgunTags,
+-        jobNames: {
+-            latestNonOpened: 'email-analytics-gifts-latest-others',
+-            missing: 'email-analytics-gifts-missing',
+-            latestOpened: 'email-analytics-gifts-latest-opened',
+-            scheduled: 'email-analytics-gifts-scheduled',
+-        },
+-        cursorSeed: {
+-            tableName: 'gift_deliveries',
+-            eventColumns: {
+-                delivered: 'outcome_at',
+-                failed: 'outcome_at',
+-            },
+-        },
+-        metrics,
+-        settingsCache,
+-        createEventProcessor: () => new gift_email_analytics_batch_processor_1.GiftEmailAnalyticsBatchProcessor({ giftDeliveryService }),
+-    });
+     registerShutdownTasks(ghostServer);
++    return;
++  }
++  const queries = new import_queries.Queries(db.knex);
++  const newsletterEmailEventProcessor = new import_email_event_processor.default({
++    domainEvents,
++    db,
++    eventStorage: new import_newsletter_email_event_storage.default({
++      config,
++      db,
++      membersRepository,
++      models: {
++        Email,
++        EmailRecipientFailure,
++        EmailSpamComplaintEvent
++      },
++      emailSuppressionList,
++      prometheusClient
++    }),
++    prometheusClient
++  });
++  const newsletterMailgunTags = ["bulk-email"];
++  const automationMailgunTags = [import_constants.AUTOMATION_EMAIL_TAG];
++  const giftMailgunTags = [import_constants2.GIFT_DELIVERY_EMAIL_TAG];
++  const mailgunTagFromConfig = config.get("bulkEmail:mailgun:tag");
++  if (mailgunTagFromConfig) {
++    newsletterMailgunTags.push(mailgunTagFromConfig);
++    automationMailgunTags.push(mailgunTagFromConfig);
++    giftMailgunTags.push(mailgunTagFromConfig);
++  }
++  prometheusClient?.registerCounter({
++    name: import_newsletter_email_analytics_batch_processor.AGGREGATE_MEMBER_STATS_METRIC_NAME,
++    help: "Count of member stats aggregations"
++  });
++  const emailConfig = config.get("adapters:email");
++  const sesAnalyticsConfig = config.get("emailAnalytics:ses") || emailConfig?.ses;
++  let newsletterFetchEvents;
++  if (emailConfig?.active === "ses") {
++    if (!sesAnalyticsConfig?.queueUrl) {
++      throw new import_errors.default.IncorrectUsageError({
++        message: "SES email analytics requires emailAnalytics.ses.queueUrl configuration"
++      });
++    }
++    const sesProvider = new import_email_analytics_provider_ses.default({ config: sesAnalyticsConfig });
++    newsletterFetchEvents = ({ batchHandler, ...options }) => sesProvider.fetchLatest(batchHandler, options);
++  }
++  newsletters = new import_email_analytics_service_wrapper.EmailAnalyticsServiceWrapper({
++    logName: "newsletters",
++    jobType: import_email_analytics_fetch_latest_job.default.type,
++    config,
++    queries,
++    mailgunTags: newsletterMailgunTags,
++    jobNames: {
++      latestNonOpened: "email-analytics-latest-others",
++      missing: "email-analytics-missing",
++      latestOpened: "email-analytics-latest-opened",
++      scheduled: "email-analytics-scheduled"
++    },
++    cursorSeed: {
++      tableName: "email_recipients",
++      eventColumns: {
++        delivered: "delivered_at",
++        opened: "opened_at",
++        failed: "failed_at"
++      }
++    },
++    metrics,
++    settingsCache,
++    fetchEvents: newsletterFetchEvents,
++    createEventProcessor: () => new import_newsletter_email_analytics_batch_processor2.NewsletterEmailAnalyticsBatchProcessor({
++      config,
++      emailEventProcessor: newsletterEmailEventProcessor,
++      prometheusClient,
++      queries
++    })
++  });
++  automations = new import_email_analytics_service_wrapper.EmailAnalyticsServiceWrapper({
++    logName: "automations",
++    jobType: import_email_analytics_automation_fetch_latest_job.default.type,
++    config,
++    queries,
++    mailgunTags: automationMailgunTags,
++    jobNames: {
++      latestNonOpened: "email-analytics-automation-latest-others",
++      missing: "email-analytics-automation-missing",
++      latestOpened: "email-analytics-automation-latest-opened",
++      scheduled: "email-analytics-automation-scheduled"
++    },
++    cursorSeed: {
++      tableName: "automated_email_recipients",
++      eventColumns: {
++        delivered: "delivered_at",
++        opened: "opened_at"
++      }
++    },
++    metrics,
++    settingsCache,
++    createEventProcessor: () => new import_automation_email_analytics_batch_processor.AutomationEmailAnalyticsBatchProcessor({
++      automationsApi
++    })
++  });
++  gifts = new import_email_analytics_service_wrapper.EmailAnalyticsServiceWrapper({
++    logName: "gifts",
++    jobType: import_email_analytics_gift_fetch_latest_job.default.type,
++    config,
++    queries,
++    mailgunTags: giftMailgunTags,
++    jobNames: {
++      latestNonOpened: "email-analytics-gifts-latest-others",
++      missing: "email-analytics-gifts-missing",
++      latestOpened: "email-analytics-gifts-latest-opened",
++      scheduled: "email-analytics-gifts-scheduled"
++    },
++    cursorSeed: {
++      tableName: "gift_deliveries",
++      eventColumns: {
++        delivered: "outcome_at",
++        failed: "outcome_at"
++      }
++    },
++    metrics,
++    settingsCache,
++    createEventProcessor: () => new import_gift_email_analytics_batch_processor.GiftEmailAnalyticsBatchProcessor({ giftDeliveryService })
++  });
++  registerShutdownTasks(ghostServer);
+ };
+-exports.init = init;
++// Annotate the CommonJS export names for ESM import in node:
++0 && (module.exports = {
++  getAutomations,
++  getGifts,
++  getNewsletters,
++  init
++});

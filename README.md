@@ -1,0 +1,56 @@
+# Ghost SES Updater
+
+This repository adds Amazon SES email delivery and email analytics to a self-hosted Ghost installation. It includes a guarded Google Cloud workflow that creates a replacement VM, updates Ghost, applies the SES overlay, verifies the result, and transfers the existing static IP only after the candidate is healthy.
+
+The implementation was tested against Ghost 6.83.0 on Google Cloud. The SES account and event configuration were established some time ago and have not been freshly re-created for this release. Treat the setup steps as a tested configuration path and verify your own AWS account, region, sending limits, and DNS before relying on it.
+
+## First-time SES setup
+
+1. Verify the sender identity in Amazon SES.
+2. Request production access if the account is still in the SES sandbox.
+3. Run `./setup-aws-infrastructure.sh` with the variables in `.env`.
+4. Confirm the configuration set publishes delivery, open, click, bounce, and complaint events to SNS/SQS. Ghost analytics uses SQS. Keep click tracking disabled in SES if Ghost is handling newsletter links.
+5. Restrict IAM credentials to the SES, SNS, and SQS actions required by setup and runtime.
+
+Never commit `.env`, AWS keys, server addresses, or SSH keys.
+
+## Google Cloud update
+
+Install `gcloud`, `jq`, `curl`, `expect`, and `ssh`. Copy `.env.example` to `.env` and configure the project, zone, VM, SSH access, SES values, and matching Ghost source checkout.
+
+Run a read-only check first:
+
+```bash
+./update.sh precheck
+```
+
+Run the guarded replacement-VM update:
+
+```bash
+./update.sh ses speedy adminui
+```
+
+The updater checks that the SES patch bundle matches the latest Ghost release, creates a machine-image backup, installs Ghost on a candidate VM, applies and verifies the SES overlay, optionally deploys the matching admin build, checks HTTP health, returns the candidate to its normal machine size, and asks before transferring the existing IP.
+
+Port the patch bundle to a new Ghost release and build its admin UI before running the command. The release alignment gate intentionally stops when versions differ.
+
+## Traditional hosting
+
+For a host that cannot create replacement VMs, take a provider snapshot or backup, then run:
+
+```bash
+./apply-ses-patch.sh --update-config /var/www/ghost
+./verify-ses-installation.sh /var/www/ghost
+```
+
+Restart Ghost only after verification passes. Keep a provider snapshot and a copy of the previous Ghost version so rollback does not depend on this script. Set `GHOST_DIR` when using `patch-ses-only.sh` with a nonstandard installation path.
+
+The repository cannot test every provider, init system, filesystem layout, or Ghost installation method. Adapt the path and service commands for your host.
+
+## Customization
+
+The patch files target a specific Ghost release. Port them when Ghost changes the affected server or admin files. Adapt VM discovery, backup, candidate creation, health checks, and IP cutover for another provider while preserving the release gate and post-patch verification.
+
+## Status
+
+This project was extracted from a private, production-tested deployment so others can inspect and adapt the SES integration. The next production update will exercise this public repository before it is treated as a stable release.

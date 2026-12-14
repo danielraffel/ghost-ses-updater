@@ -1,0 +1,148 @@
+diff --git a/apps/admin-x-framework/src/api/config.ts b/apps/admin-x-framework/src/api/config.ts
+index 15a31b6f95..640bc29cc7 100644
+--- a/apps/admin-x-framework/src/api/config.ts
++++ b/apps/admin-x-framework/src/api/config.ts
+@@ -26,6 +26,11 @@ export type Config = {
+     id?: string;
+   };
+   emailAnalytics?: boolean;
++  emailProvider?: {
++    active: string;
++    configurationSource: 'environment' | `config.${string}.json`;
++    isConfigured: boolean;
++  };
+   klipy?: {
+     apiKey?: string | null;
+     contentFilter?: string;
+diff --git a/apps/admin/src/settings/email/email-provider-status.tsx b/apps/admin/src/settings/email/email-provider-status.tsx
+new file mode 100644
+index 0000000000..ce3b6b8713
+--- /dev/null
++++ b/apps/admin/src/settings/email/email-provider-status.tsx
+@@ -0,0 +1,37 @@
++import React from 'react';
++import TopLevelGroup from '@/settings/components/top-level-group';
++import {Inline} from '@tryghost/shade/primitives';
++import {LucideIcon} from '@tryghost/shade/utils';
++import {SettingGroupContent, SettingGroupValue, SettingGroupValueContent, SettingGroupValueTitle} from '@tryghost/shade/patterns';
++import {useGlobalData} from '@/settings/providers/global-data-context';
++
++const EmailProviderStatus: React.FC<{keywords: string[]}> = ({keywords}) => {
++    const {config} = useGlobalData();
++    const provider = config.emailProvider;
++    const providerName = provider?.active === 'ses' ? 'Amazon SES' : provider?.active === 'mailgun' ? 'Mailgun' : 'Not configured';
++    const configurationSource = provider?.configurationSource || `config.${config.environment}.json`;
++
++    return (
++        <TopLevelGroup keywords={keywords} navid='email-provider' testId='email-provider' title='Email provider'>
++            <SettingGroupContent>
++                <SettingGroupValue>
++                    <SettingGroupValueTitle>Active provider</SettingGroupValueTitle>
++                    <SettingGroupValueContent>
++                        <Inline align='center' gap='sm'>
++                            {provider?.isConfigured && <LucideIcon.Check className='size-4 text-state-success' />}
++                            {providerName}
++                        </Inline>
++                    </SettingGroupValueContent>
++                </SettingGroupValue>
++                <SettingGroupValue>
++                    <SettingGroupValueTitle>Configuration source</SettingGroupValueTitle>
++                    <SettingGroupValueContent>
++                        {configurationSource === 'environment' ? 'Environment variables' : <code>{configurationSource}</code>}
++                    </SettingGroupValueContent>
++                </SettingGroupValue>
++            </SettingGroupContent>
++        </TopLevelGroup>
++    );
++};
++
++export default EmailProviderStatus;
+diff --git a/apps/admin/src/settings/email/email-settings.tsx b/apps/admin/src/settings/email/email-settings.tsx
+index b0afbd5160..95def9d6b3 100644
+--- a/apps/admin/src/settings/email/email-settings.tsx
++++ b/apps/admin/src/settings/email/email-settings.tsx
+@@ -1,6 +1,7 @@
+ import DefaultRecipients from './default-recipients';
+ import EnableNewsletters from './enable-newsletters';
+ import MailGun from './mailgun';
++import EmailProviderStatus from './email-provider-status';
+ import Newsletters from './newsletters';
+ import React from 'react';
+ import SearchableSection from '@/settings/components/searchable-section';
+@@ -11,18 +12,21 @@ import { searchKeywords } from './search-keywords';
+ const EmailSettings: React.FC = () => {
+   const { config } = useGlobalData();
+   const hasNewslettersEnabled = useNewslettersEnabled() === true;
+-  const hasMailgun = hasNewslettersEnabled && !config.mailgunIsConfigured;
++  const hasConfiguredProvider = config.emailProvider?.isConfigured || config.mailgunIsConfigured;
++  const hasMailgun = hasNewslettersEnabled && !hasConfiguredProvider;
+   const visibleSearchKeywords = [
+     searchKeywords.enableNewsletters,
+     ...(hasNewslettersEnabled
+       ? [searchKeywords.defaultRecipients, searchKeywords.newsletters]
+       : []),
++    searchKeywords.emailProvider,
+     ...(hasMailgun ? [searchKeywords.mailgun] : []),
+   ].flat();
+
+   return (
+     <SearchableSection keywords={visibleSearchKeywords} title="Newsletters">
+       <EnableNewsletters keywords={searchKeywords.enableNewsletters} />
++      <EmailProviderStatus keywords={searchKeywords.emailProvider} />
+       {hasNewslettersEnabled && (
+         <>
+           <DefaultRecipients keywords={searchKeywords.defaultRecipients} />
+diff --git a/apps/admin/src/settings/email/emails-search-keywords.ts b/apps/admin/src/settings/email/emails-search-keywords.ts
+index e259cda930..40211e63da 100644
+--- a/apps/admin/src/settings/email/emails-search-keywords.ts
++++ b/apps/admin/src/settings/email/emails-search-keywords.ts
+@@ -20,4 +20,5 @@ export const searchKeywords = {
+   ],
+   defaultRecipients: ['newsletters', 'default recipients', 'emails'],
+   mailgun: ['mailgun', 'emails', 'newsletters'],
++  emailProvider: ['email provider', 'amazon ses', 'ses', 'mailgun', 'environment', 'development', 'production'],
+ };
+diff --git a/apps/admin/src/settings/email/emails.tsx b/apps/admin/src/settings/email/emails.tsx
+index 7946df6784..84efd1c7c0 100644
+--- a/apps/admin/src/settings/email/emails.tsx
++++ b/apps/admin/src/settings/email/emails.tsx
+@@ -1,6 +1,7 @@
+ import DefaultRecipients from './default-recipients';
+ import EnableNewsletters from './enable-newsletters';
+ import MailGun from './mailgun';
++import EmailProviderStatus from './email-provider-status';
+ import NewslettersTabContent, {
+   type NewslettersFilter,
+ } from './newsletters/newsletters-tab-content';
+@@ -225,17 +226,20 @@ const EmailsGroup: React.FC<{ keywords: string[]; newslettersEnabled: boolean }>
+ const Emails: React.FC = () => {
+   const { config } = useGlobalData();
+   const hasNewslettersEnabled = useNewslettersEnabled() === true;
+-  const hasMailgun = hasNewslettersEnabled && !config.mailgunIsConfigured;
++  const hasConfiguredProvider = config.emailProvider?.isConfigured || config.mailgunIsConfigured;
++  const hasMailgun = hasNewslettersEnabled && !hasConfiguredProvider;
+   const visibleSearchKeywords = [
+     searchKeywords.enableNewsletters,
+     ...(hasNewslettersEnabled ? [searchKeywords.defaultRecipients] : []),
+     searchKeywords.emails,
++    searchKeywords.emailProvider,
+     ...(hasMailgun ? [searchKeywords.mailgun] : []),
+   ].flat();
+
+   return (
+     <SearchableSection keywords={visibleSearchKeywords} title="Email">
+       <EnableNewsletters keywords={searchKeywords.enableNewsletters} />
++      <EmailProviderStatus keywords={searchKeywords.emailProvider} />
+       {hasNewslettersEnabled && <DefaultRecipients keywords={searchKeywords.defaultRecipients} />}
+       <EmailsGroup keywords={searchKeywords.emails} newslettersEnabled={hasNewslettersEnabled} />
+       {hasMailgun && <MailGun keywords={searchKeywords.mailgun} />}
+diff --git a/apps/admin/src/settings/email/search-keywords.ts b/apps/admin/src/settings/email/search-keywords.ts
+index 54cdf5f5ba..e007c9cc34 100644
+--- a/apps/admin/src/settings/email/search-keywords.ts
++++ b/apps/admin/src/settings/email/search-keywords.ts
+@@ -11,4 +11,5 @@ export const searchKeywords = {
+   newsletters: ['newsletters', 'emails', 'design', 'customization'],
+   defaultRecipients: ['newsletters', 'default recipients', 'emails'],
+   mailgun: ['mailgun', 'emails', 'newsletters'],
++  emailProvider: ['email provider', 'amazon ses', 'ses', 'mailgun', 'environment', 'development', 'production'],
+ };
