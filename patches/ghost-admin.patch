@@ -36,6 +36,24 @@ index 1e7f52e368..a1efe9fcaf 100644
        </Text>
      );
    }
+diff --git a/clients/admin/src/editor/publish/use-publish-inputs.test.ts b/clients/admin/src/editor/publish/use-publish-inputs.test.ts
+index 8dc10768c9..14f9bbcc97 100644
+--- a/clients/admin/src/editor/publish/use-publish-inputs.test.ts
++++ b/clients/admin/src/editor/publish/use-publish-inputs.test.ts
+@@ -55,6 +55,13 @@ describe('assemblePublishInputs', () => {
+     });
+   });
+ 
++  it('accepts a configured SES provider', () => {
++    const data = boundary({ configData: { config: { emailProvider: { isConfigured: true } } } });
++    const assembled = assemblePublishInputs(data);
++    expect(assembled.isValid).toBe(true);
++    expect(assembled.site.mailgunConfigured).toBe(true);
++  });
++
+   it.each([[[]], [['spam.xyz']]])(
+     'accepts the array-valued settings Core calculates (%j)',
+     (blockedDomains) => {
 diff --git a/clients/admin/src/editor/publish/use-publish-inputs.ts b/clients/admin/src/editor/publish/use-publish-inputs.ts
 index 88fca7c599..cf4fc27962 100644
 --- a/clients/admin/src/editor/publish/use-publish-inputs.ts
