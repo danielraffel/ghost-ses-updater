@@ -6,6 +6,28 @@ This repository adds Amazon SES email delivery and email analytics to a self-hos
 
 The implementation was tested against Ghost 6.84.0 on Google Cloud. The SES account and event configuration were established some time ago and have not been freshly re-created for this release. Treat the setup steps as a tested configuration path and verify your own AWS account, region, sending limits, and DNS before relying on it.
 
+## What you provide
+
+There are two stages. The first stage configures Amazon SES for your domain. The second stage updates Ghost and reapplies the SES integration whenever Ghost releases a new version.
+
+For the first stage, provide:
+
+- An AWS account and region
+- A verified sender address or domain in SES
+- Production SES access if the account is still in the sandbox
+- An IAM credential with the SES, SNS, and SQS permissions used by the setup
+- A domain provider where you can add verification and email-authentication DNS records
+- An SQS queue URL and configuration values in `.env`
+
+For the recurring update, provide:
+
+- A Ghost installation on a supported GCP VM
+- `gcloud` access to the project
+- SSH access to the VM
+- A matching Ghost source checkout when deploying the Admin build
+
+The recurring updater does two things together. It updates the Ghost installation to the latest release, then reapplies and verifies the SES server and Admin patches for that release.
+
 ## First-time SES setup
 
 Install the AWS CLI before running the SES setup script. Confirm it is available and authenticated for the region you plan to use.
